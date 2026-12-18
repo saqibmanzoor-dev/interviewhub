@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import app from '../src/app.js';
 import { protect, protectOptional } from '../src/middleware/authMiddleware.js';
 import {
   generateAccessToken,
@@ -123,5 +125,25 @@ describe('Phase 1 & 2 Security & Logic Verification', () => {
     );
     expect(res3.body.data.status).toBe('Execution Error');
     expect(res3.body.data.stderr).toContain('external sandbox runner');
+  });
+
+  it('CORS allows same-origin Vercel aliases and dev localhost ports while blocking unknown third-party origins', async () => {
+    const sameOriginRes = await request(app)
+      .get('/health')
+      .set('Host', 'interviewhub-prod.vercel.app')
+      .set('Origin', 'https://interviewhub-prod.vercel.app');
+    expect(sameOriginRes.status).toBe(200);
+    expect(sameOriginRes.headers['access-control-allow-origin']).toBe('https://interviewhub-prod.vercel.app');
+
+    const devRes = await request(app)
+      .get('/health')
+      .set('Origin', 'http://localhost:5175');
+    expect(devRes.status).toBe(200);
+    expect(devRes.headers['access-control-allow-origin']).toBe('http://localhost:5175');
+
+    const evilRes = await request(app)
+      .get('/health')
+      .set('Origin', 'https://evil-attacker.example');
+    expect(evilRes.status).toBe(403);
   });
 });

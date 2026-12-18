@@ -31,39 +31,48 @@ app.use(helmet({
   crossOriginEmbedderPolicy: false
 }));
 
-// Explicit CORS allowlist (never reflect arbitrary origins with credentials)
+// Explicit CORS allowlist + automatic same-origin support (for Vercel aliases & previews)
 function getAllowedOrigins() {
-  const configured = (process.env.CORS_ORIGINS || process.env.CLIENT_URL || '')
-    .split(',')
+  const configured = [
+    ...(process.env.CORS_ORIGINS || '').split(','),
+    process.env.CLIENT_URL || '',
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+    process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : '',
+    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : ''
+  ]
     .map((o) => o.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
-  if (process.env.NODE_ENV !== 'production') {
-    configured.push(
-      'http://localhost:5173',
-      'http://localhost:5174',
-      'http://127.0.0.1:5173',
-      'http://localhost:3000'
-    );
-  }
   return new Set(configured);
 }
 
-app.use(cors({
-  origin(origin, callback) {
-    // Allow same-origin / server-to-server / curl requests without Origin header
-    if (!origin) return callback(null, true);
-    const normalized = origin.replace(/\/+$/, '');
-    const allowed = getAllowedOrigins();
-    if (allowed.has(normalized)) {
-      return callback(null, true);
-    }
-    if (process.env.VERCEL_URL && normalized === `https://${process.env.VERCEL_URL}`) {
-      return callback(null, true);
-    }
-    return callback(new Error('Origin not allowed by CORS'));
-  },
-  credentials: true
+function isOriginAllowed(req, origin) {
+  if (!origin) return true;
+  const normalized = origin.replace(/\/+$/, '');
+
+  // Always allow genuine same-origin requests (browsers send Origin on same-origin POST/PUT/PATCH)
+  const reqHost = (req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (reqHost && (normalized === `https://${reqHost}` || normalized === `http://${reqHost}`)) {
+    return true;
+  }
+
+  // Allow localhost / LAN dev origins in non-production environments
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/i.test(normalized)
+  ) {
+    return true;
+  }
+
+  return getAllowedOrigins().has(normalized);
+}
+
+app.use(cors((req, callback) => {
+  const origin = req.headers.origin;
+  if (isOriginAllowed(req, origin)) {
+    return callback(null, { origin: true, credentials: true });
+  }
+  return callback(new Error('Origin not allowed by CORS'));
 }));
 
 app.use(express.json({ limit: '2mb' }));
