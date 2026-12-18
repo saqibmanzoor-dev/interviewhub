@@ -325,6 +325,102 @@ export async function getInterviews(req, res, next) {
   }
 }
 
+// Short-lived cache for dynamic TURN credentials fetched from Metered API
+let cachedMeteredIce = { servers: null, expiresAt: 0 };
+
+const DEFAULT_STUN_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' }
+];
+
+/**
+ * Returns WebRTC ICE (STUN + TURN) servers for the interview room.
+ * Supports:
+ * 1) Dynamic Metered TURN API via METERED_DOMAIN + METERED_API_KEY (recommended on Vercel)
+ * 2) Static TURN credentials via TURN_URL + TURN_USERNAME + TURN_CREDENTIAL
+ * 3) Public STUN + OpenRelay fallback when no custom TURN env vars are configured
+ */
+export async function getIceServers(_req, res) {
+  try {
+    const servers = [...DEFAULT_STUN_SERVERS];
+    let turnConfigured = false;
+
+    const meteredDomain = process.env.METERED_DOMAIN?.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const meteredApiKey = process.env.METERED_API_KEY?.trim();
+
+    if (meteredDomain && meteredApiKey) {
+      if (cachedMeteredIce.servers && Date.now() < cachedMeteredIce.expiresAt) {
+        servers.push(...cachedMeteredIce.servers);
+        turnConfigured = true;
+      } else {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 4000);
+          const resp = await fetch(
+            `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`,
+            { signal: controller.signal }
+          );
+          clearTimeout(timer);
+          if (resp.ok) {
+            const list = await resp.json();
+            if (Array.isArray(list) && list.length > 0) {
+              cachedMeteredIce = { servers: list, expiresAt: Date.now() + 5 * 60_000 };
+              servers.push(...list);
+              turnConfigured = true;
+            }
+          }
+        } catch (err) {
+          console.warn('[ICE] Failed to fetch Metered TURN credentials:', err.message);
+        }
+      }
+    }
+
+    const staticTurnUrl = process.env.TURN_URL?.trim();
+    if (!turnConfigured && staticTurnUrl) {
+      const turnConfig = {
+        urls: staticTurnUrl.split(',').map((u) => u.trim()).filter(Boolean)
+      };
+      if (process.env.TURN_USERNAME?.trim()) turnConfig.username = process.env.TURN_USERNAME.trim();
+      if (process.env.TURN_CREDENTIAL?.trim()) turnConfig.credential = process.env.TURN_CREDENTIAL.trim();
+      if (turnConfig.urls.length > 0) {
+        servers.push(turnConfig);
+        turnConfigured = true;
+      }
+    }
+
+    if (!turnConfigured) {
+      servers.push({
+        urls: [
+          'turn:openrelay.metered.ca:80',
+          'turn:openrelay.metered.ca:443',
+          'turn:openrelay.metered.ca:443?transport=tcp'
+        ],
+        username: 'openrelayproject',
+        credential: 'openrelayproject'
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        iceServers: servers,
+        turnConfigured
+      }
+    });
+  } catch (err) {
+    console.error('[getIceServers Error]', err.message);
+    return res.json({
+      success: true,
+      data: {
+        iceServers: DEFAULT_STUN_SERVERS,
+        turnConfigured: false
+      }
+    });
+  }
+}
+
 export async function getInterviewById(req, res, next) {
   try {
     const rawId = String(req.params.id || '').trim();
@@ -697,7 +793,7 @@ export async function syncRoomState(req, res) {
     const verifiedRole = req.user?.role || (role === 'candidate' ? 'candidate' : 'candidate');
     const verifiedName = req.user?.name || (typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : 'Guest');
     const now = new Date();
-    const cutoff = new Date(now.getTime() - 20_000);
+    const cutoff = new Date(now.getTime() - 12_000);
     const sigCutoff = new Date(now.getTime() - 30_000);
 
     // Ensure RoomState document exists atomically

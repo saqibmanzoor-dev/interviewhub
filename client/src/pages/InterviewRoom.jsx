@@ -470,29 +470,41 @@ export default function InterviewRoom() {
 
     initTransport();
 
-    const handleBeforeUnload = () => {
-      if (syncModeRef.current === 'http') {
-        api.post(`/interviews/${encodeURIComponent(meetingCode)}/sync`, {
-          sessionId: mySessionId,
-          leave: true
+    const sendLeaveKeepalive = () => {
+      if (syncModeRef.current !== 'http') return;
+      const baseUrl = (api.defaults.baseURL || '/api/v1').replace(/\/+$/, '');
+      const url = `${baseUrl}/interviews/${encodeURIComponent(meetingCode)}/sync`;
+      const token = localStorage.getItem('interviewhub_token');
+      const headers = { 'Content-Type': 'application/json' };
+      if (token && token !== 'null' && token !== 'undefined') {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      try {
+        fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ sessionId: mySessionId, leave: true }),
+          keepalive: true
         }).catch(() => {});
+      } catch {
+        // Ignore unload network errors
       }
     };
-    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    window.addEventListener('pagehide', sendLeaveKeepalive);
+    window.addEventListener('beforeunload', sendLeaveKeepalive);
 
     return () => {
       unmounted = true;
-      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', sendLeaveKeepalive);
+      window.removeEventListener('beforeunload', sendLeaveKeepalive);
       clearTimeout(pollTimer);
       clearTimeout(fastFlushTimer);
       if (codeDebounceRef.current) clearTimeout(codeDebounceRef.current);
       triggerFastSyncRef.current = null;
 
       if (syncModeRef.current === 'http') {
-        api.post(`/interviews/${encodeURIComponent(meetingCode)}/sync`, {
-          sessionId: mySessionId,
-          leave: true
-        }).catch(() => {});
+        sendLeaveKeepalive();
       } else if (socketRef.current) {
         socketRef.current.emit('room:leave');
       }
@@ -504,27 +516,47 @@ export default function InterviewRoom() {
     };
   }, [meetingCode, user?.name, user?.role]);
 
-  // Automatic ICE restart retry for the elected caller if media negotiation fails
+  const myPeerId = syncMode === 'socket' ? socketRef.current?.id : sessionIdRef.current;
+  const remotePeerCount = participants.filter((p) => {
+    const pid = p?.socketId || p?.sessionId;
+    return pid && pid !== myPeerId;
+  }).length;
+
+  // Watchdog: retry with a clean re-offer if ICE fails OR if handshake stalls while a peer is present
   useEffect(() => {
-    if (media.connectionState === 'connected') {
+    if (media.remoteConnected || media.connectionState === 'connected') {
       iceRetryCountRef.current = 0;
       return undefined;
     }
-    if (media.connectionState !== 'failed') return undefined;
+    if (remotePeerCount === 0) return undefined;
 
     const targetPeerId = activeRemotePeerRef.current;
     const myId = syncModeRef.current === 'socket' ? socketRef.current?.id : sessionIdRef.current;
-    if (!targetPeerId || !myId || !(myId < targetPeerId) || iceRetryCountRef.current >= 3) {
+    if (!targetPeerId || !myId || !(myId < targetPeerId) || iceRetryCountRef.current >= 4) {
       return undefined;
     }
 
+    const delayMs = media.connectionState === 'failed' ? 2000 : 8000;
     const retryTimer = setTimeout(() => {
       iceRetryCountRef.current += 1;
-      mediaHandlersRef.current.createOfferForPeer(targetPeerId, { iceRestart: true });
-    }, 1500);
+      mediaHandlersRef.current.createOfferForPeer(targetPeerId, {
+        iceRestart: true,
+        forceReset: true
+      });
+    }, delayMs);
 
     return () => clearTimeout(retryTimer);
-  }, [media.connectionState]);
+  }, [media.connectionState, media.remoteConnected, remotePeerCount]);
+
+  function handleRetryVideo() {
+    const targetPeerId = activeRemotePeerRef.current;
+    if (!targetPeerId) return;
+    iceRetryCountRef.current = 0;
+    mediaHandlersRef.current.createOfferForPeer(targetPeerId, {
+      iceRestart: true,
+      forceReset: true
+    });
+  }
 
   function handleCodeChange(nextCode) {
     setCode(nextCode);
@@ -653,12 +685,6 @@ export default function InterviewRoom() {
     );
   }
 
-  const myPeerId = syncMode === 'socket' ? socketRef.current?.id : sessionIdRef.current;
-  const remotePeerCount = participants.filter((p) => {
-    const pid = p?.socketId || p?.sessionId;
-    return pid && pid !== myPeerId;
-  }).length;
-
   return (
     <div className="h-screen bg-[#09090b] text-zinc-100 flex flex-col overflow-hidden">
       {/* Minimal Room Top Bar */}
@@ -722,6 +748,10 @@ export default function InterviewRoom() {
             remoteConnected={media.remoteConnected}
             connectionState={media.connectionState}
             peerCount={remotePeerCount}
+            turnConfigured={media.turnConfigured}
+            autoplayBlocked={media.autoplayBlocked}
+            onResumePlayback={media.resumeRemotePlayback}
+            onRetryVideo={handleRetryVideo}
             onToggleMic={media.toggleMic}
             onToggleVideo={media.toggleVideo}
             onToggleScreenShare={media.toggleScreenShare}

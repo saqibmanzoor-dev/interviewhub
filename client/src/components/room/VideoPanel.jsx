@@ -1,5 +1,5 @@
 import React from 'react';
-import { Mic, MicOff, Monitor, MonitorOff, Video, VideoOff } from 'lucide-react';
+import { Mic, MicOff, Monitor, MonitorOff, RefreshCw, Video, VideoOff, Volume2 } from 'lucide-react';
 import { Button } from '../ui';
 
 export default function VideoPanel({
@@ -12,6 +12,10 @@ export default function VideoPanel({
   remoteConnected,
   connectionState = 'idle',
   peerCount = 0,
+  turnConfigured = false,
+  autoplayBlocked = false,
+  onResumePlayback,
+  onRetryVideo,
   onToggleMic,
   onToggleVideo,
   onToggleScreenShare
@@ -20,8 +24,12 @@ export default function VideoPanel({
     peerCount === 0
       ? 'Waiting for peer to join…'
       : connectionState === 'failed'
-        ? 'Video connection failed — retrying…'
-        : 'Peer joined — connecting video…';
+        ? turnConfigured
+          ? 'Video connection failed'
+          : 'Network blocked — TURN relay needed'
+        : connectionState === 'signaling'
+          ? 'Peer joined — exchanging handshake…'
+          : 'Peer joined — connecting video…';
 
   return (
     <div className="border-b border-zinc-800 bg-[#0b0b0d] p-3 space-y-2.5">
@@ -35,9 +43,29 @@ export default function VideoPanel({
             className="h-full w-full object-cover"
           />
           {!remoteConnected && (
-            <div className="absolute inset-0 flex items-center justify-center px-2 text-center text-[11px] text-zinc-500">
-              {remoteStatusText}
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-2 text-center text-[11px] text-zinc-400">
+              <span>{remoteStatusText}</span>
+              {peerCount > 0 && onRetryVideo && (
+                <button
+                  type="button"
+                  onClick={onRetryVideo}
+                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900/90 px-2 py-0.5 text-[10px] text-zinc-200 hover:bg-zinc-800"
+                >
+                  <RefreshCw className="h-2.5 w-2.5" />
+                  Retry
+                </button>
+              )}
             </div>
+          )}
+          {remoteConnected && autoplayBlocked && onResumePlayback && (
+            <button
+              type="button"
+              onClick={onResumePlayback}
+              className="absolute inset-0 flex items-center justify-center gap-1.5 bg-black/60 text-[11px] font-medium text-zinc-100"
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              Tap for audio/video
+            </button>
           )}
           <span className="absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-zinc-300">
             Peer

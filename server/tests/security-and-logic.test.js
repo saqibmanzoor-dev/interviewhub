@@ -12,6 +12,7 @@ import {
 import { zonedWallTimeToUtc } from '../src/services/availabilityService.js';
 import { escapeHtml, escapeRegex, getSafeClientUrl } from '../src/utils/security.js';
 import { executeCode } from '../src/controllers/codeExecutionController.js';
+import { getIceServers } from '../src/controllers/interviewController.js';
 import RoomState from '../src/models/RoomState.js';
 import { sendMeetingStartedEmail } from '../src/services/emailService.js';
 
@@ -206,5 +207,41 @@ describe('Phase 1 & 2 Security & Logic Verification', () => {
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('ok');
     expect(typeof res.body.isServerless).toBe('boolean');
+  });
+
+  it('getIceServers returns STUN servers and honors server-side TURN env vars without exposing secrets in client code', async () => {
+    const prevUrl = process.env.TURN_URL;
+    const prevUser = process.env.TURN_USERNAME;
+    const prevCred = process.env.TURN_CREDENTIAL;
+    const prevMeteredDomain = process.env.METERED_DOMAIN;
+    const prevMeteredKey = process.env.METERED_API_KEY;
+
+    try {
+      delete process.env.METERED_DOMAIN;
+      delete process.env.METERED_API_KEY;
+      delete process.env.TURN_URL;
+      const fallbackRes = createMockRes();
+      await getIceServers({}, fallbackRes);
+      expect(fallbackRes.statusCode).toBe(200);
+      expect(fallbackRes.body.data.turnConfigured).toBe(false);
+      expect(fallbackRes.body.data.iceServers.some((s) => String(s.urls).includes('stun:'))).toBe(true);
+
+      process.env.TURN_URL = 'turn:turn.example.org:443,turns:turn.example.org:443?transport=tcp';
+      process.env.TURN_USERNAME = 'demo-user';
+      process.env.TURN_CREDENTIAL = 'demo-pass';
+      const customRes = createMockRes();
+      await getIceServers({}, customRes);
+      expect(customRes.statusCode).toBe(200);
+      expect(customRes.body.data.turnConfigured).toBe(true);
+      const turnEntry = customRes.body.data.iceServers.find((s) => s.username === 'demo-user');
+      expect(turnEntry).toBeDefined();
+      expect(turnEntry.urls).toEqual(['turn:turn.example.org:443', 'turns:turn.example.org:443?transport=tcp']);
+    } finally {
+      if (prevUrl === undefined) delete process.env.TURN_URL; else process.env.TURN_URL = prevUrl;
+      if (prevUser === undefined) delete process.env.TURN_USERNAME; else process.env.TURN_USERNAME = prevUser;
+      if (prevCred === undefined) delete process.env.TURN_CREDENTIAL; else process.env.TURN_CREDENTIAL = prevCred;
+      if (prevMeteredDomain === undefined) delete process.env.METERED_DOMAIN; else process.env.METERED_DOMAIN = prevMeteredDomain;
+      if (prevMeteredKey === undefined) delete process.env.METERED_API_KEY; else process.env.METERED_API_KEY = prevMeteredKey;
+    }
   });
 });
