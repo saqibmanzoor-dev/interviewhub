@@ -219,4 +219,38 @@ describe('InterviewHub Backend API Suite', () => {
     expect(peerA2.status).toBe(200);
     expect(peerA2.body.data.signals.some((s) => s.type === 'answer' && s.payload?.sdp === 'v=0-mock-answer')).toBe(true);
   });
+
+  it('GET /api/v1/interviews includes interviews a candidate joined via a shared room link', async () => {
+    const uniqueEmail = `shared.peer.${Date.now()}@example.com`;
+    const regRes = await request(app)
+      .post('/api/v1/auth/register')
+      .send({
+        name: 'Shared Link Peer',
+        email: uniqueEmail,
+        password: 'Password123!',
+        role: 'candidate'
+      });
+    expect(regRes.status).toBe(201);
+    const peerToken = regRes.body.data.token;
+
+    // Before joining, peer has no interviews
+    const beforeRes = await request(app)
+      .get('/api/v1/interviews')
+      .set('Authorization', `Bearer ${peerToken}`);
+    expect(beforeRes.status).toBe(200);
+    expect(beforeRes.body.data.some((i) => i.meetingCode === testMeetingCode)).toBe(false);
+
+    // Join via shared meetingCode
+    const joinRes = await request(app)
+      .post(`/api/v1/interviews/${testMeetingCode}/join`)
+      .set('Authorization', `Bearer ${peerToken}`);
+    expect(joinRes.status).toBe(200);
+
+    // After joining, interview appears in peer's /interviews list
+    const afterRes = await request(app)
+      .get('/api/v1/interviews')
+      .set('Authorization', `Bearer ${peerToken}`);
+    expect(afterRes.status).toBe(200);
+    expect(afterRes.body.data.some((i) => i.meetingCode === testMeetingCode)).toBe(true);
+  });
 });

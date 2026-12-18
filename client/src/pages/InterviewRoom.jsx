@@ -33,6 +33,7 @@ export default function InterviewRoom() {
   const outgoingSignalsRef = useRef([]);
   const mediaStateRef = useRef({ mic: true, video: true });
   const activeRemotePeerRef = useRef(null);
+  const iceRetryCountRef = useRef(0);
   const triggerFastSyncRef = useRef(null);
   const seenMessageIdsRef = useRef(new Set());
   const endedNotifiedRef = useRef(false);
@@ -140,20 +141,49 @@ export default function InterviewRoom() {
     return () => { active = false; };
   }, [meetingCode, isStaff]);
 
-  // Connect via Socket.IO when available, automatically falling back to serverless HTTP /sync (Vercel)
+  // Select room transport authoritatively from /health (isServerless ? HTTP /sync : Socket.IO)
+  // so peers talking to the same backend never split-brain into separate room stores.
   useEffect(() => {
     if (!meetingCode) return undefined;
 
     let unmounted = false;
     let pollTimer = null;
     let fastFlushTimer = null;
-    let fallbackTimer = null;
     let syncInFlight = false;
     let syncQueuedAfterFlight = false;
 
     const mySessionId = sessionIdRef.current;
     const displayName = user?.name || 'Guest Candidate';
     const displayRole = user?.role || 'candidate';
+
+    const reconcileRemotePeer = (myId, peerIds) => {
+      if (!myId) return;
+      const otherIds = Array.from(new Set(peerIds.filter((id) => id && id !== myId))).sort();
+      if (otherIds.length === 0) {
+        if (activeRemotePeerRef.current) {
+          activeRemotePeerRef.current = null;
+          iceRetryCountRef.current = 0;
+          mediaHandlersRef.current.closePeerConnection();
+        }
+        return;
+      }
+
+      const targetPeerId = otherIds[0];
+      if (activeRemotePeerRef.current && activeRemotePeerRef.current !== targetPeerId) {
+        mediaHandlersRef.current.closePeerConnection();
+        activeRemotePeerRef.current = null;
+        iceRetryCountRef.current = 0;
+      }
+
+      if (myId < targetPeerId && activeRemotePeerRef.current !== targetPeerId) {
+        activeRemotePeerRef.current = targetPeerId;
+        iceRetryCountRef.current = 0;
+        mediaHandlersRef.current.createOfferForPeer(targetPeerId);
+      } else if (!activeRemotePeerRef.current) {
+        activeRemotePeerRef.current = targetPeerId;
+        iceRetryCountRef.current = 0;
+      }
+    };
 
     const mergeMessages = (incoming) => {
       if (!Array.isArray(incoming) || incoming.length === 0) return;
@@ -215,30 +245,10 @@ export default function InterviewRoom() {
         if (state) {
           if (Array.isArray(state.participants)) {
             setParticipants(state.participants);
-
-            // Deterministic single-caller election across HTTP-synced peers
-            const otherPeers = state.participants
-              .filter((p) => p?.sessionId && p.sessionId !== mySessionId)
-              .sort((a, b) => a.sessionId.localeCompare(b.sessionId));
-
-            if (otherPeers.length === 0) {
-              if (activeRemotePeerRef.current) {
-                activeRemotePeerRef.current = null;
-                mediaHandlersRef.current.closePeerConnection();
-              }
-            } else {
-              const targetPeer = otherPeers[0];
-              if (activeRemotePeerRef.current && activeRemotePeerRef.current !== targetPeer.sessionId) {
-                mediaHandlersRef.current.closePeerConnection();
-                activeRemotePeerRef.current = null;
-              }
-              if (mySessionId < targetPeer.sessionId && activeRemotePeerRef.current !== targetPeer.sessionId) {
-                activeRemotePeerRef.current = targetPeer.sessionId;
-                mediaHandlersRef.current.createOfferForPeer(targetPeer.sessionId);
-              } else if (!activeRemotePeerRef.current) {
-                activeRemotePeerRef.current = targetPeer.sessionId;
-              }
-            }
+            reconcileRemotePeer(
+              mySessionId,
+              state.participants.map((p) => p?.sessionId)
+            );
           }
 
           // Process incoming WebRTC signals (offers/answers first, then ICE candidates)
@@ -329,9 +339,8 @@ export default function InterviewRoom() {
 
     triggerFastSyncRef.current = scheduleFastSync;
 
-    const activateHttpFallback = () => {
+    const startHttpSync = () => {
       if (unmounted || syncModeRef.current === 'http') return;
-      clearTimeout(fallbackTimer);
       disconnectSocket();
       socketRef.current = null;
       syncModeRef.current = 'http';
@@ -339,95 +348,127 @@ export default function InterviewRoom() {
       runHttpSync();
     };
 
-    // Start Socket.IO attempt; fall back automatically if WebSockets are unavailable (e.g., Vercel serverless)
-    const socket = getSocket();
-    socketRef.current = socket;
-
-    const joinSocketRoom = () => {
+    const startSocketSync = () => {
       if (unmounted) return;
-      clearTimeout(fallbackTimer);
-      syncModeRef.current = 'socket';
-      setSyncMode('socket');
-      socket.emit('room:join', {
-        interviewId: meetingCode,
-        user: { name: displayName }
+      const socket = getSocket();
+      socketRef.current = socket;
+
+      const joinSocketRoom = () => {
+        if (unmounted) return;
+        syncModeRef.current = 'socket';
+        setSyncMode('socket');
+        socket.emit('room:join', {
+          interviewId: meetingCode,
+          user: { name: displayName }
+        });
+      };
+
+      // Register all event listeners BEFORE joining so no initial room:state or signal is missed
+      socket.on('connect', joinSocketRoom);
+
+      socket.on('room:state', (state) => {
+        if (Array.isArray(state.participants)) {
+          setParticipants(state.participants);
+          reconcileRemotePeer(
+            socket.id,
+            state.participants.map((p) => p?.socketId)
+          );
+        }
+        if (typeof state.activeCode === 'string') setCode(state.activeCode);
+        if (state.activeLanguage) setLanguage(state.activeLanguage);
+        if (state.challenge !== undefined) setActiveChallenge(state.challenge);
+        if (Array.isArray(state.messages)) {
+          state.messages.forEach((m) => {
+            const key = m._id || m.id;
+            if (key) seenMessageIdsRef.current.add(key);
+          });
+          setMessages(state.messages);
+        }
       });
+
+      socket.on('room:participant-joined', ({ participants: list }) => {
+        if (Array.isArray(list)) {
+          setParticipants(list);
+          reconcileRemotePeer(
+            socket.id,
+            list.map((p) => p?.socketId)
+          );
+        }
+      });
+
+      socket.on('room:participant-left', ({ participants: list }) => {
+        if (Array.isArray(list)) {
+          setParticipants(list);
+          reconcileRemotePeer(
+            socket.id,
+            list.map((p) => p?.socketId)
+          );
+        } else {
+          activeRemotePeerRef.current = null;
+          mediaHandlersRef.current.closePeerConnection();
+        }
+      });
+
+      socket.on('media:state-updated', ({ participants: list }) => {
+        if (Array.isArray(list)) setParticipants(list);
+      });
+
+      socket.on('webrtc:offer', (data) => {
+        if (data?.senderSocketId) activeRemotePeerRef.current = data.senderSocketId;
+        mediaHandlersRef.current.handleOffer(data);
+      });
+      socket.on('webrtc:answer', (data) => mediaHandlersRef.current.handleAnswer(data));
+      socket.on('webrtc:ice-candidate', (data) => mediaHandlersRef.current.handleIceCandidate(data));
+
+      socket.on('editor:update', ({ code: nextCode, language: nextLang }) => {
+        if (typeof nextCode === 'string') setCode(nextCode);
+        if (nextLang) setLanguage(nextLang);
+      });
+
+      socket.on('editor:challenge-updated', ({ challenge, activeCode }) => {
+        setActiveChallenge(challenge || null);
+        if (typeof activeCode === 'string') setCode(activeCode);
+      });
+
+      socket.on('editor:run-result', (result) => {
+        setExecutionResult(result);
+      });
+
+      socket.on('chat:message', (msg) => {
+        mergeMessages([msg]);
+      });
+
+      socket.on('interview:ended', () => {
+        endedNotifiedRef.current = true;
+        toast.info('Interview session ended');
+        setInterview((prev) => (prev ? { ...prev, status: 'completed' } : prev));
+      });
+
+      if (socket.connected) {
+        joinSocketRoom();
+      }
     };
 
-    if (socket.connected) {
-      joinSocketRoom();
-    } else {
-      fallbackTimer = setTimeout(() => {
-        if (!socket.connected && syncModeRef.current !== 'socket') {
-          activateHttpFallback();
-        }
-      }, 2000);
+    async function initTransport() {
+      let useServerlessHttp = false;
+      try {
+        const healthRes = await api.get('/health', { timeout: 5000 });
+        useServerlessHttp = Boolean(healthRes.data?.isServerless);
+      } catch {
+        const host = window.location.hostname;
+        const isLocalHost = /^(localhost|127\.0\.0\.1|192\.168\.|10\.)/i.test(host);
+        useServerlessHttp = !isLocalHost;
+      }
+
+      if (unmounted) return;
+      if (useServerlessHttp) {
+        startHttpSync();
+      } else {
+        startSocketSync();
+      }
     }
 
-    socket.on('connect', joinSocketRoom);
-    socket.on('connect_error', () => {
-      if (syncModeRef.current !== 'socket') {
-        activateHttpFallback();
-      }
-    });
-
-    socket.on('room:state', (state) => {
-      if (Array.isArray(state.participants)) setParticipants(state.participants);
-      if (typeof state.activeCode === 'string') setCode(state.activeCode);
-      if (state.activeLanguage) setLanguage(state.activeLanguage);
-      if (state.challenge !== undefined) setActiveChallenge(state.challenge);
-      if (Array.isArray(state.messages)) {
-        state.messages.forEach((m) => {
-          const key = m._id || m.id;
-          if (key) seenMessageIdsRef.current.add(key);
-        });
-        setMessages(state.messages);
-      }
-    });
-
-    socket.on('room:participant-joined', ({ participant, participants: list }) => {
-      if (Array.isArray(list)) setParticipants(list);
-      if (participant?.socketId && participant.socketId !== socket.id) {
-        mediaHandlersRef.current.createOfferForPeer(participant.socketId);
-      }
-    });
-
-    socket.on('room:participant-left', ({ participants: list }) => {
-      if (Array.isArray(list)) setParticipants(list);
-      mediaHandlersRef.current.closePeerConnection();
-    });
-
-    socket.on('media:state-updated', ({ participants: list }) => {
-      if (Array.isArray(list)) setParticipants(list);
-    });
-
-    socket.on('webrtc:offer', (data) => mediaHandlersRef.current.handleOffer(data));
-    socket.on('webrtc:answer', (data) => mediaHandlersRef.current.handleAnswer(data));
-    socket.on('webrtc:ice-candidate', (data) => mediaHandlersRef.current.handleIceCandidate(data));
-
-    socket.on('editor:update', ({ code: nextCode, language: nextLang }) => {
-      if (typeof nextCode === 'string') setCode(nextCode);
-      if (nextLang) setLanguage(nextLang);
-    });
-
-    socket.on('editor:challenge-updated', ({ challenge, activeCode }) => {
-      setActiveChallenge(challenge || null);
-      if (typeof activeCode === 'string') setCode(activeCode);
-    });
-
-    socket.on('editor:run-result', (result) => {
-      setExecutionResult(result);
-    });
-
-    socket.on('chat:message', (msg) => {
-      mergeMessages([msg]);
-    });
-
-    socket.on('interview:ended', () => {
-      endedNotifiedRef.current = true;
-      toast.info('Interview session ended');
-      setInterview((prev) => (prev ? { ...prev, status: 'completed' } : prev));
-    });
+    initTransport();
 
     const handleBeforeUnload = () => {
       if (syncModeRef.current === 'http') {
@@ -442,7 +483,6 @@ export default function InterviewRoom() {
     return () => {
       unmounted = true;
       window.removeEventListener('beforeunload', handleBeforeUnload);
-      clearTimeout(fallbackTimer);
       clearTimeout(pollTimer);
       clearTimeout(fastFlushTimer);
       if (codeDebounceRef.current) clearTimeout(codeDebounceRef.current);
@@ -459,9 +499,32 @@ export default function InterviewRoom() {
       disconnectSocket();
       socketRef.current = null;
       activeRemotePeerRef.current = null;
+      iceRetryCountRef.current = 0;
       syncModeRef.current = 'connecting';
     };
   }, [meetingCode, user?.name, user?.role]);
+
+  // Automatic ICE restart retry for the elected caller if media negotiation fails
+  useEffect(() => {
+    if (media.connectionState === 'connected') {
+      iceRetryCountRef.current = 0;
+      return undefined;
+    }
+    if (media.connectionState !== 'failed') return undefined;
+
+    const targetPeerId = activeRemotePeerRef.current;
+    const myId = syncModeRef.current === 'socket' ? socketRef.current?.id : sessionIdRef.current;
+    if (!targetPeerId || !myId || !(myId < targetPeerId) || iceRetryCountRef.current >= 3) {
+      return undefined;
+    }
+
+    const retryTimer = setTimeout(() => {
+      iceRetryCountRef.current += 1;
+      mediaHandlersRef.current.createOfferForPeer(targetPeerId, { iceRestart: true });
+    }, 1500);
+
+    return () => clearTimeout(retryTimer);
+  }, [media.connectionState]);
 
   function handleCodeChange(nextCode) {
     setCode(nextCode);
@@ -590,6 +653,12 @@ export default function InterviewRoom() {
     );
   }
 
+  const myPeerId = syncMode === 'socket' ? socketRef.current?.id : sessionIdRef.current;
+  const remotePeerCount = participants.filter((p) => {
+    const pid = p?.socketId || p?.sessionId;
+    return pid && pid !== myPeerId;
+  }).length;
+
   return (
     <div className="h-screen bg-[#09090b] text-zinc-100 flex flex-col overflow-hidden">
       {/* Minimal Room Top Bar */}
@@ -651,6 +720,8 @@ export default function InterviewRoom() {
             screenSharing={media.screenSharing}
             mediaError={media.mediaError}
             remoteConnected={media.remoteConnected}
+            connectionState={media.connectionState}
+            peerCount={remotePeerCount}
             onToggleMic={media.toggleMic}
             onToggleVideo={media.toggleVideo}
             onToggleScreenShare={media.toggleScreenShare}

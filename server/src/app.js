@@ -105,6 +105,17 @@ const codeExecLimiter = rateLimit({
   message: { success: false, message: 'Too many code executions. Please wait a moment.' }
 });
 
+// Health check endpoint (registered before DB middleware so liveness/transport checks never block on DB)
+app.get(['/health', '/api/health', '/api/v1/health'], (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'InterviewHub API',
+    environment: process.env.NODE_ENV || 'development',
+    isServerless: Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME),
+    timestamp: new Date().toISOString()
+  });
+});
+
 // Ensure MongoDB connection is active before processing database operations
 app.use('/api/v1', ensureDBConnected);
 app.use('/v1', ensureDBConnected);
@@ -126,17 +137,6 @@ function mountApiRoutes(prefix) {
 
 mountApiRoutes('/api/v1');
 mountApiRoutes('/v1');
-
-// Health check endpoint
-app.get(['/health', '/api/health', '/api/v1/health'], (_req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'InterviewHub API',
-    environment: process.env.NODE_ENV || 'development',
-    isServerless: Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME),
-    timestamp: new Date().toISOString()
-  });
-});
 
 // 404 handler
 app.use((req, res) => {

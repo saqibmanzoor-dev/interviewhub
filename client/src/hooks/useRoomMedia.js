@@ -12,6 +12,16 @@ function buildIceServers() {
     if (import.meta.env.VITE_TURN_USERNAME) turnConfig.username = import.meta.env.VITE_TURN_USERNAME;
     if (import.meta.env.VITE_TURN_CREDENTIAL) turnConfig.credential = import.meta.env.VITE_TURN_CREDENTIAL;
     servers.push(turnConfig);
+  } else if (import.meta.env.VITE_DISABLE_DEFAULT_TURN !== 'true') {
+    servers.push({
+      urls: [
+        'turn:openrelay.metered.ca:80',
+        'turn:openrelay.metered.ca:443',
+        'turn:openrelay.metered.ca:443?transport=tcp'
+      ],
+      username: 'openrelayproject',
+      credential: 'openrelayproject'
+    });
   }
   return servers;
 }
@@ -28,6 +38,7 @@ export function useRoomMedia({ onSendSignal, onMediaToggle }) {
   const [screenSharing, setScreenSharing] = useState(false);
   const [mediaError, setMediaError] = useState('');
   const [remoteConnected, setRemoteConnected] = useState(false);
+  const [connectionState, setConnectionState] = useState('idle'); // 'idle' | 'connecting' | 'connected' | 'failed'
 
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
@@ -58,13 +69,20 @@ export function useRoomMedia({ onSendSignal, onMediaToggle }) {
     const pc = pcRef.current;
     if (!pc || !stream) return;
 
-    const senders = pc.getSenders();
+    const transceivers = pc.getTransceivers();
     for (const track of stream.getTracks()) {
-      const existing = senders.find(
-        (s) => s.track?.kind === track.kind || (!s.track && pc.getTransceivers().some((t) => t.sender === s && t.receiver?.track?.kind === track.kind))
+      const matchingTransceiver = transceivers.find(
+        (t) => !t.stopped && (t.sender?.track?.kind === track.kind || t.receiver?.track?.kind === track.kind)
       );
-      if (existing) {
-        existing.replaceTrack(track).catch(() => {});
+      if (matchingTransceiver?.sender) {
+        if (matchingTransceiver.direction === 'recvonly' || matchingTransceiver.direction === 'inactive') {
+          try {
+            matchingTransceiver.direction = 'sendrecv';
+          } catch {
+            // Ignore if browser disallows changing direction in current state
+          }
+        }
+        matchingTransceiver.sender.replaceTrack(track).catch(() => {});
       } else {
         try {
           pc.addTrack(track, stream);
@@ -91,37 +109,42 @@ export function useRoomMedia({ onSendSignal, onMediaToggle }) {
       remoteVideoRef.current.srcObject = null;
     }
     setRemoteConnected(false);
+    setConnectionState('idle');
   }, []);
 
   const ensurePeerConnection = useCallback(
-    (targetPeerId) => {
+    (targetPeerId, { isOfferer = false } = {}) => {
       if (pcRef.current && remotePeerIdRef.current === targetPeerId) {
         return pcRef.current;
       }
       closePeerConnection();
       remotePeerIdRef.current = targetPeerId;
+      setConnectionState('connecting');
 
       const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
       pcRef.current = pc;
 
-      const activeStream = screenStreamRef.current || localStreamRef.current;
-      if (activeStream) {
-        const audioTracks = activeStream.getAudioTracks();
-        const videoTracks = activeStream.getVideoTracks();
-        if (audioTracks.length > 0) {
-          audioTracks.forEach((track) => pc.addTrack(track, activeStream));
+      // Only pre-create tracks/transceivers for the offerer. For the answerer,
+      // wait until setRemoteDescription(offer) associates the remote m-lines.
+      if (isOfferer) {
+        const activeStream = screenStreamRef.current || localStreamRef.current;
+        if (activeStream) {
+          const audioTracks = activeStream.getAudioTracks();
+          const videoTracks = activeStream.getVideoTracks();
+          if (audioTracks.length > 0) {
+            audioTracks.forEach((track) => pc.addTrack(track, activeStream));
+          } else {
+            pc.addTransceiver('audio', { direction: 'sendrecv' });
+          }
+          if (videoTracks.length > 0) {
+            videoTracks.forEach((track) => pc.addTrack(track, activeStream));
+          } else {
+            pc.addTransceiver('video', { direction: 'sendrecv' });
+          }
         } else {
           pc.addTransceiver('audio', { direction: 'sendrecv' });
-        }
-        if (videoTracks.length > 0) {
-          videoTracks.forEach((track) => pc.addTrack(track, activeStream));
-        } else {
           pc.addTransceiver('video', { direction: 'sendrecv' });
         }
-      } else {
-        // Reserve sendrecv transceivers so offers/answers negotiate audio+video even before getUserMedia resolves
-        pc.addTransceiver('audio', { direction: 'sendrecv' });
-        pc.addTransceiver('video', { direction: 'sendrecv' });
       }
 
       pc.onicecandidate = (event) => {
@@ -146,6 +169,7 @@ export function useRoomMedia({ onSendSignal, onMediaToggle }) {
           remoteVideoRef.current.play?.().catch(() => {});
         }
         setRemoteConnected(true);
+        setConnectionState('connected');
       };
 
       const handleStateChange = () => {
@@ -153,8 +177,15 @@ export function useRoomMedia({ onSendSignal, onMediaToggle }) {
         const conn = pc.connectionState;
         if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
           setRemoteConnected(true);
-        } else if (['disconnected', 'failed', 'closed'].includes(ice) || ['failed', 'closed'].includes(conn)) {
+          setConnectionState('connected');
+        } else if (ice === 'failed' || conn === 'failed') {
           setRemoteConnected(false);
+          setConnectionState('failed');
+        } else if (ice === 'closed' || conn === 'closed') {
+          setRemoteConnected(false);
+          setConnectionState('idle');
+        } else if (ice === 'disconnected' || ice === 'checking' || conn === 'connecting') {
+          setConnectionState('connecting');
         }
       };
 
@@ -167,11 +198,15 @@ export function useRoomMedia({ onSendSignal, onMediaToggle }) {
   );
 
   const createOfferForPeer = useCallback(
-    async (targetPeerId) => {
+    async (targetPeerId, { iceRestart = false } = {}) => {
       if (!targetPeerId || !sendSignalRef.current) return;
       try {
-        const pc = ensurePeerConnection(targetPeerId);
-        const offer = await pc.createOffer();
+        const pc = ensurePeerConnection(targetPeerId, { isOfferer: true });
+        if (!iceRestart && pc.signalingState === 'have-local-offer') {
+          return;
+        }
+        setConnectionState('connecting');
+        const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
         await pc.setLocalDescription(offer);
         sendSignalRef.current('offer', targetPeerId, {
           type: pc.localDescription.type,
@@ -189,11 +224,33 @@ export function useRoomMedia({ onSendSignal, onMediaToggle }) {
       const peerId = senderId || senderSocketId;
       if (!peerId || !sdp || !sendSignalRef.current) return;
       try {
-        const pc = ensurePeerConnection(peerId);
+        const pc = ensurePeerConnection(peerId, { isOfferer: false });
         if (pc.signalingState !== 'stable') {
           await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
         }
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+
+        // Bind local media tracks to the remote-negotiated transceivers without creating duplicates
+        const activeStream = screenStreamRef.current || localStreamRef.current;
+        const localByKind = {
+          audio: activeStream?.getAudioTracks?.()[0] || null,
+          video: activeStream?.getVideoTracks?.()[0] || null
+        };
+        for (const transceiver of pc.getTransceivers()) {
+          if (transceiver.stopped) continue;
+          const kind = transceiver.receiver?.track?.kind;
+          if (kind === 'audio' || kind === 'video') {
+            try {
+              transceiver.direction = 'sendrecv';
+            } catch {
+              // Ignore if direction cannot be updated
+            }
+            if (localByKind[kind]) {
+              await transceiver.sender.replaceTrack(localByKind[kind]).catch(() => {});
+            }
+          }
+        }
+
         for (const candidate of pendingIceRef.current) {
           await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
         }
@@ -334,6 +391,7 @@ export function useRoomMedia({ onSendSignal, onMediaToggle }) {
     screenSharing,
     mediaError,
     remoteConnected,
+    connectionState,
     toggleMic,
     toggleVideo,
     toggleScreenShare,

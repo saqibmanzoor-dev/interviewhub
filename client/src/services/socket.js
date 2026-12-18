@@ -15,9 +15,9 @@ export function getSocket() {
   if (!socket) {
     const token = localStorage.getItem('interviewhub_token');
     socket = io(resolveSocketUrl(), {
-      transports: ['websocket', 'polling'],
+      transports: ['polling', 'websocket'],
       autoConnect: true,
-      reconnectionAttempts: 8,
+      reconnectionAttempts: 10,
       reconnectionDelay: 1000,
       auth: token ? { token } : {}
     });

@@ -10,10 +10,19 @@ export default function VideoPanel({
   screenSharing,
   mediaError,
   remoteConnected,
+  connectionState = 'idle',
+  peerCount = 0,
   onToggleMic,
   onToggleVideo,
   onToggleScreenShare
 }) {
+  const remoteStatusText =
+    peerCount === 0
+      ? 'Waiting for peer to join…'
+      : connectionState === 'failed'
+        ? 'Video connection failed — retrying…'
+        : 'Peer joined — connecting video…';
+
   return (
     <div className="border-b border-zinc-800 bg-[#0b0b0d] p-3 space-y-2.5">
       <div className="grid grid-cols-2 gap-2">
@@ -26,8 +35,8 @@ export default function VideoPanel({
             className="h-full w-full object-cover"
           />
           {!remoteConnected && (
-            <div className="absolute inset-0 flex items-center justify-center text-[11px] text-zinc-500">
-              Waiting for peer…
+            <div className="absolute inset-0 flex items-center justify-center px-2 text-center text-[11px] text-zinc-500">
+              {remoteStatusText}
             </div>
           )}
           <span className="absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-zinc-300">

@@ -283,7 +283,17 @@ export async function getInterviews(req, res, next) {
     const query = {};
 
     if (req.user.role === 'candidate') {
-      query.candidateId = req.user._id;
+      const joinedInterviewIds = await InterviewSession.distinct('interviewId', {
+        participantIds: req.user._id
+      });
+      const candidateClauses = [{ candidateId: req.user._id }];
+      if (typeof req.user.email === 'string' && req.user.email.trim()) {
+        candidateClauses.push({ attendeeEmail: req.user.email.toLowerCase().trim() });
+      }
+      if (joinedInterviewIds.length > 0) {
+        candidateClauses.push({ _id: { $in: joinedInterviewIds } });
+      }
+      query.$or = candidateClauses;
     } else if (req.user.role === 'interviewer') {
       query.$or = [{ interviewerIds: req.user._id }, { createdBy: req.user._id }];
     } else if (req.user.organizationId) {
@@ -444,18 +454,29 @@ export async function joinInterview(req, res, next) {
 
     let session = null;
     if (req.user) {
-      session = await InterviewSession.findOne({
-        interviewId: interview._id,
+      const joinEvent = {
+        eventType: 'join',
         userId: req.user._id,
-        leftAt: null
-      });
+        timestamp: new Date(),
+        metadata: { role: req.user.role }
+      };
+
+      session = await InterviewSession.findOneAndUpdate(
+        { interviewId: interview._id, sessionStatus: 'active' },
+        {
+          $addToSet: { participantIds: req.user._id },
+          $push: { connectionEvents: joinEvent }
+        },
+        { new: true }
+      );
 
       if (!session) {
         session = await InterviewSession.create({
           interviewId: interview._id,
-          userId: req.user._id,
-          role: req.user.role,
-          joinedAt: new Date()
+          participantIds: [req.user._id],
+          startedAt: new Date(),
+          sessionStatus: 'active',
+          connectionEvents: [joinEvent]
         });
       }
 
@@ -593,8 +614,8 @@ export async function endInterview(req, res, next) {
     await interview.save();
 
     await InterviewSession.updateMany(
-      { interviewId: interview._id, leftAt: null },
-      { leftAt: now }
+      { interviewId: interview._id, sessionStatus: 'active' },
+      { $set: { sessionStatus: 'closed', endedAt: now } }
     );
 
     const startRef = interview.actualStart || interview.scheduledStart || now;

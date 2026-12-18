@@ -200,4 +200,11 @@ describe('Phase 1 & 2 Security & Logic Verification', () => {
     expect(mockRes.success).toBe(true);
     expect(mockRes.simulated).toBe(true);
   });
+
+  it('GET /api/v1/health exposes boolean isServerless flag for authoritative room transport selection', async () => {
+    const res = await request(app).get('/api/v1/health');
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('ok');
+    expect(typeof res.body.isServerless).toBe('boolean');
+  });
 });
