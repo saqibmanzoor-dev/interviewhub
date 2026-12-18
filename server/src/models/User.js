@@ -8,14 +8,16 @@ const authProviderSchema = new mongoose.Schema({
 const userSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true },
   email: { type: String, required: true, unique: true, lowercase: true, trim: true },
-  passwordHash: { type: String, default: null },
+  passwordHash: { type: String, default: null, select: false },
+  passwordResetTokenHash: { type: String, default: null, select: false },
+  passwordResetExpiresAt: { type: Date, default: null, select: false },
   avatar: { type: String, default: '' },
   role: {
     type: String,
     enum: ['candidate', 'interviewer', 'recruiter', 'admin'],
     default: 'candidate'
   },
-  title: { type: String, default: '' }, // e.g. Senior Software Engineer
+  title: { type: String, default: '' },
   bio: { type: String, default: '' },
   timezone: { type: String, default: 'UTC' },
   bookingSlug: { type: String, unique: true, sparse: true, lowercase: true, trim: true },
@@ -29,7 +31,23 @@ const userSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now }
 }, {
-  timestamps: true
+  timestamps: true,
+  toJSON: {
+    transform(_doc, ret) {
+      delete ret.passwordHash;
+      delete ret.passwordResetTokenHash;
+      delete ret.passwordResetExpiresAt;
+      return ret;
+    }
+  },
+  toObject: {
+    transform(_doc, ret) {
+      delete ret.passwordHash;
+      delete ret.passwordResetTokenHash;
+      delete ret.passwordResetExpiresAt;
+      return ret;
+    }
+  }
 });
 
 userSchema.index({ email: 1, organizationId: 1 });

@@ -2,27 +2,32 @@ import { io } from 'socket.io-client';
 
 let socket = null;
 
+function resolveSocketUrl() {
+  if (import.meta.env.VITE_SOCKET_URL) return import.meta.env.VITE_SOCKET_URL;
+  const apiUrl = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL;
+  if (apiUrl && /^https?:\/\//i.test(apiUrl)) {
+    return apiUrl.replace(/\/api\/v1\/?$/, '');
+  }
+  return window.location.origin;
+}
+
 export function getSocket() {
   if (!socket) {
-    socket = io(import.meta.env.VITE_SOCKET_URL || window.location.origin, {
-      autoConnect: false,
-      reconnectionAttempts: 5,
-      timeout: 10000
+    const token = localStorage.getItem('interviewhub_token');
+    socket = io(resolveSocketUrl(), {
+      transports: ['websocket', 'polling'],
+      autoConnect: true,
+      reconnectionAttempts: 8,
+      reconnectionDelay: 1000,
+      auth: token ? { token } : {}
     });
   }
   return socket;
 }
 
-export function connectSocket() {
-  const s = getSocket();
-  if (!s.connected) {
-    s.connect();
-  }
-  return s;
-}
-
 export function disconnectSocket() {
   if (socket) {
+    socket.removeAllListeners();
     socket.disconnect();
     socket = null;
   }

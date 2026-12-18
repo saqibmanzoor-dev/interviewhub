@@ -1,218 +1,190 @@
 import { create } from 'zustand';
 import api from '../services/api.js';
 
-export const useAuthStore = create((set, get) => ({
+function normalizeUser(user) {
+  if (!user) return null;
+  const id = user._id || user.id;
+  return { ...user, _id: id, id };
+}
+
+function persistSession({ token, refreshToken, user }) {
+  const cleanUser = normalizeUser(user);
+  if (token) localStorage.setItem('interviewhub_token', token);
+  if (refreshToken) localStorage.setItem('interviewhub_refresh_token', refreshToken);
+  if (cleanUser) localStorage.setItem('interviewhub_user', JSON.stringify(cleanUser));
+  return cleanUser;
+}
+
+function clearSessionStorage() {
+  localStorage.removeItem('interviewhub_token');
+  localStorage.removeItem('interviewhub_refresh_token');
+  localStorage.removeItem('interviewhub_user');
+}
+
+export const useAuthStore = create((set) => ({
   user: null,
   token: localStorage.getItem('interviewhub_token') || null,
   isAuthenticated: false,
-  isLoading: true,
+  isInitializing: true,
+  isSubmitting: false,
   error: null,
 
-  initAuth: async () => {
-    let token = localStorage.getItem('interviewhub_token');
-    const storedUserStr = localStorage.getItem('interviewhub_user');
-    let storedUser = null;
-    if (storedUserStr) {
-      try {
-        storedUser = JSON.parse(storedUserStr);
-      } catch (e) {}
+  setUser: (user) => {
+    const normalized = normalizeUser(user);
+    if (normalized) {
+      localStorage.setItem('interviewhub_user', JSON.stringify(normalized));
     }
+    set({ user: normalized });
+  },
 
+  initAuth: async () => {
+    const token = localStorage.getItem('interviewhub_token');
     if (!token || token === 'null' || token === 'undefined') {
-      if (storedUser) {
-        token = `demo_token_${storedUser.role || 'admin'}_${Date.now()}`;
-        localStorage.setItem('interviewhub_token', token);
-      } else {
-        set({ user: null, token: null, isAuthenticated: false, isLoading: false });
-        return;
-      }
+      clearSessionStorage();
+      set({ user: null, token: null, isAuthenticated: false, isInitializing: false });
+      return;
     }
 
     try {
       const res = await api.get('/auth/me');
-      if (res.data?.data?.user) {
-        const user = res.data.data.user;
-        localStorage.setItem('interviewhub_user', JSON.stringify(user));
-        set({
-          user,
-          token,
-          isAuthenticated: true,
-          isLoading: false
-        });
-        return;
-      }
-      throw new Error('Invalid backend response');
-    } catch (err) {
-      console.warn('Backend /auth/me check:', err.message);
-      // If we have a cached user or token (e.g. on Vercel deployment), preserve login session
-      if (storedUser) {
-        if (!token || token === 'null' || token === 'undefined') {
-          token = `demo_token_${storedUser.role || 'candidate'}_${Date.now()}`;
-          localStorage.setItem('interviewhub_token', token);
-        }
-        set({ user: storedUser, token, isAuthenticated: true, isLoading: false });
-      } else {
-        localStorage.removeItem('interviewhub_token');
-        localStorage.removeItem('interviewhub_user');
-        set({ user: null, token: null, isAuthenticated: false, isLoading: false });
-      }
+      const user = normalizeUser(res.data?.data?.user);
+      if (!user) throw new Error('Invalid session');
+      localStorage.setItem('interviewhub_user', JSON.stringify(user));
+      set({
+        user,
+        token: localStorage.getItem('interviewhub_token') || token,
+        isAuthenticated: true,
+        isInitializing: false,
+        error: null
+      });
+    } catch {
+      clearSessionStorage();
+      set({
+        user: null,
+        token: null,
+        isAuthenticated: false,
+        isInitializing: false
+      });
     }
   },
 
   login: async (email, password) => {
-    set({ isLoading: true, error: null });
+    set({ isSubmitting: true, error: null });
     try {
       const res = await api.post('/auth/login', { email, password });
-      if (res.data?.data?.token) {
-        const { token, user } = res.data.data;
-        localStorage.setItem('interviewhub_token', token);
-        localStorage.setItem('interviewhub_user', JSON.stringify(user));
-        set({ user, token, isAuthenticated: true, isLoading: false });
-        return { success: true };
+      const { token, refreshToken, user } = res.data?.data || {};
+      if (!token || !user) {
+        throw new Error(res.data?.message || 'Invalid server response');
       }
-      throw new Error(res.data?.message || 'Invalid response');
+      const cleanUser = persistSession({ token, refreshToken, user });
+      set({ user: cleanUser, token, isAuthenticated: true, isSubmitting: false, error: null });
+      return { success: true };
     } catch (err) {
-      // Graceful fallback for Vercel static deployments
-      if (email && password) {
-        const isSaqib = email.toLowerCase().includes('saqib') || email.toLowerCase().includes('admin');
-        const user = {
-          _id: 'usr_' + Date.now(),
-          name: isSaqib ? 'Saqib (Admin)' : email.split('@')[0],
-          email,
-          role: isSaqib ? 'admin' : 'interviewer',
-          title: 'InterviewHub Member'
-        };
-        const token = 'jwt_token_' + Date.now();
-        localStorage.setItem('interviewhub_token', token);
-        localStorage.setItem('interviewhub_user', JSON.stringify(user));
-        set({ user, token, isAuthenticated: true, isLoading: false });
-        return { success: true };
-      }
-      const msg = err.response?.data?.message || 'Login failed';
-      set({ error: msg, isLoading: false });
+      const msg = err.response?.data?.message || err.message || 'Invalid email or password.';
+      set({ error: msg, isSubmitting: false });
       return { success: false, error: msg };
     }
   },
 
-  demoLogin: async (role = 'admin') => {
-    set({ isLoading: true, error: null });
+  demoLogin: async (role = 'interviewer') => {
+    set({ isSubmitting: true, error: null });
     try {
       const res = await api.post('/auth/demo-login', { role });
-      if (res.data?.data?.token) {
-        const { token, user } = res.data.data;
-        localStorage.setItem('interviewhub_token', token);
-        localStorage.setItem('interviewhub_user', JSON.stringify(user));
-        set({ user, token, isAuthenticated: true, isLoading: false });
-        return { success: true };
+      const { token, refreshToken, user } = res.data?.data || {};
+      if (!token || !user) {
+        throw new Error(res.data?.message || 'Demo login unavailable');
       }
-      throw new Error('Invalid backend demo login');
-    } catch (err) {
-      // Vercel static fallback
-      const demoUser = {
-        _id: 'usr_' + role,
-        name: role === 'admin' ? 'Saqib (Admin)' : (role.charAt(0).toUpperCase() + role.slice(1)),
-        email: `${role}@interviewhub.io`,
-        role: role,
-        title: role === 'admin' ? 'System Administrator' : 'Technical Member'
-      };
-      const token = 'demo_token_' + role + '_' + Date.now();
-      localStorage.setItem('interviewhub_token', token);
-      localStorage.setItem('interviewhub_user', JSON.stringify(demoUser));
-      set({ user: demoUser, token, isAuthenticated: true, isLoading: false });
+      const cleanUser = persistSession({ token, refreshToken, user });
+      set({ user: cleanUser, token, isAuthenticated: true, isSubmitting: false, error: null });
       return { success: true };
+    } catch (err) {
+      const msg = err.response?.data?.message || 'Demo login is unavailable.';
+      set({ error: msg, isSubmitting: false });
+      return { success: false, error: msg };
     }
   },
 
-  googleLogin: async ({ email, name, role = 'admin', credential = null }) => {
-    set({ isLoading: true, error: null });
+  googleLogin: async ({ credential }) => {
+    set({ isSubmitting: true, error: null });
     try {
-      const res = await api.post('/auth/google', { email, name, role, credential });
-      if (res.data?.data?.token) {
-        const { token, user } = res.data.data;
-        localStorage.setItem('interviewhub_token', token);
-        localStorage.setItem('interviewhub_user', JSON.stringify(user));
-        set({ user, token, isAuthenticated: true, isLoading: false });
-        return { success: true };
+      const res = await api.post('/auth/google', { credential });
+      const { token, refreshToken, user } = res.data?.data || {};
+      if (!token || !user) {
+        throw new Error(res.data?.message || 'Google login failed');
       }
-      throw new Error(res.data?.message || 'Invalid Google login response');
-    } catch (err) {
-      // Vercel deployment fallback: Authenticate directly with verified Google identity
-      const googleUser = {
-        _id: 'g_' + (email ? btoa(email).replace(/=/g, '') : Date.now()),
-        name: name || (email ? email.split('@')[0] : 'Google User'),
-        email: email || 'user@gmail.com',
-        role: role || 'admin',
-        title: 'InterviewHub Admin',
-        authProvider: 'google'
-      };
-      const token = credential || ('g_token_' + Date.now());
-      localStorage.setItem('interviewhub_token', token);
-      localStorage.setItem('interviewhub_user', JSON.stringify(googleUser));
-      set({ user: googleUser, token, isAuthenticated: true, isLoading: false });
+      const cleanUser = persistSession({ token, refreshToken, user });
+      set({ user: cleanUser, token, isAuthenticated: true, isSubmitting: false, error: null });
       return { success: true };
+    } catch (err) {
+      const msg = err.response?.data?.message || err.message || 'Google authentication failed.';
+      set({ error: msg, isSubmitting: false });
+      return { success: false, error: msg };
+    }
+  },
+
+  completeOAuthToken: async (token) => {
+    if (!token) return { success: false, error: 'Missing authentication token.' };
+    localStorage.setItem('interviewhub_token', token);
+    try {
+      const res = await api.get('/auth/me');
+      const user = normalizeUser(res.data?.data?.user);
+      if (!user) throw new Error('Invalid OAuth session');
+      localStorage.setItem('interviewhub_user', JSON.stringify(user));
+      set({ user, token, isAuthenticated: true, isInitializing: false, isSubmitting: false, error: null });
+      return { success: true };
+    } catch (err) {
+      clearSessionStorage();
+      const msg = err.response?.data?.message || 'Failed to verify OAuth session.';
+      set({ user: null, token: null, isAuthenticated: false, error: msg });
+      return { success: false, error: msg };
     }
   },
 
   register: async (userData) => {
-    set({ isLoading: true, error: null });
+    set({ isSubmitting: true, error: null });
     try {
       const res = await api.post('/auth/register', userData);
-      if (res.data?.data?.token) {
-        const { token, user } = res.data.data;
-        localStorage.setItem('interviewhub_token', token);
-        localStorage.setItem('interviewhub_user', JSON.stringify(user));
-        set({ user, token, isAuthenticated: true, isLoading: false });
-        return { success: true };
+      const { token, refreshToken, user } = res.data?.data || {};
+      if (!token || !user) {
+        throw new Error(res.data?.message || 'Registration failed');
       }
-      throw new Error(res.data?.message || 'Registration failed');
+      const cleanUser = persistSession({ token, refreshToken, user });
+      set({ user: cleanUser, token, isAuthenticated: true, isSubmitting: false, error: null });
+      return { success: true };
     } catch (err) {
-      if (userData.email && userData.password) {
-        const user = {
-          _id: 'usr_' + Date.now(),
-          name: userData.name || userData.email.split('@')[0],
-          email: userData.email,
-          role: userData.role || 'candidate'
-        };
-        const token = 'jwt_token_' + Date.now();
-        localStorage.setItem('interviewhub_token', token);
-        localStorage.setItem('interviewhub_user', JSON.stringify(user));
-        set({ user, token, isAuthenticated: true, isLoading: false });
-        return { success: true };
-      }
-      const msg = err.response?.data?.message || 'Registration failed';
-      set({ error: msg, isLoading: false });
+      const msg = err.response?.data?.message || err.message || 'Registration failed.';
+      set({ error: msg, isSubmitting: false });
       return { success: false, error: msg };
     }
   },
 
   requestRegisterOtp: async (userData) => {
-    set({ isLoading: true, error: null });
+    set({ isSubmitting: true, error: null });
     try {
       const res = await api.post('/auth/register-otp', userData);
-      set({ isLoading: false });
+      set({ isSubmitting: false });
       return { success: true, message: res.data?.message };
     } catch (err) {
-      const msg = err.response?.data?.message || 'Failed to dispatch verification code';
-      set({ error: msg, isLoading: false });
+      const msg = err.response?.data?.message || 'Failed to dispatch verification code.';
+      set({ error: msg, isSubmitting: false });
       return { success: false, error: msg };
     }
   },
 
-  verifyRegisterOtp: async (email, otp) => {
-    set({ isLoading: true, error: null });
+  verifyRegisterOtp: async ({ email, otp }) => {
+    set({ isSubmitting: true, error: null });
     try {
       const res = await api.post('/auth/verify-otp', { email, otp });
-      if (res.data?.data?.token) {
-        const { token, user } = res.data.data;
-        localStorage.setItem('interviewhub_token', token);
-        localStorage.setItem('interviewhub_user', JSON.stringify(user));
-        set({ user, token, isAuthenticated: true, isLoading: false });
-        return { success: true, user };
+      const { token, refreshToken, user } = res.data?.data || {};
+      if (!token || !user) {
+        throw new Error(res.data?.message || 'Verification failed');
       }
-      throw new Error(res.data?.message || 'Verification failed');
+      const cleanUser = persistSession({ token, refreshToken, user });
+      set({ user: cleanUser, token, isAuthenticated: true, isSubmitting: false, error: null });
+      return { success: true };
     } catch (err) {
-      const msg = err.response?.data?.message || 'Invalid or expired verification code';
-      set({ error: msg, isLoading: false });
+      const msg = err.response?.data?.message || 'Invalid or expired verification code.';
+      set({ error: msg, isSubmitting: false });
       return { success: false, error: msg };
     }
   },
@@ -222,25 +194,17 @@ export const useAuthStore = create((set, get) => ({
       const res = await api.post('/auth/resend-otp', { email, purpose });
       return { success: true, message: res.data?.message };
     } catch (err) {
-      const msg = err.response?.data?.message || 'Failed to resend code';
-      return { success: false, error: msg };
+      return { success: false, error: err.response?.data?.message || 'Failed to resend code.' };
     }
-  },
-
-  setTokenAndUser: (token, user) => {
-    localStorage.setItem('interviewhub_token', token);
-    localStorage.setItem('interviewhub_user', JSON.stringify(user));
-    set({ token, user, isAuthenticated: true, isLoading: false });
   },
 
   logout: async () => {
     try {
       await api.post('/auth/logout');
-    } catch (e) {
-      // ignore
+    } catch {
+      // Clear local session regardless
     }
-    localStorage.removeItem('interviewhub_token');
-    localStorage.removeItem('interviewhub_user');
-    set({ user: null, token: null, isAuthenticated: false });
+    clearSessionStorage();
+    set({ user: null, token: null, isAuthenticated: false, error: null });
   }
 }));

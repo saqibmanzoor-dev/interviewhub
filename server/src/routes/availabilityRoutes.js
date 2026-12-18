@@ -1,21 +1,20 @@
 import express from 'express';
-import { 
-  getMyAvailability, 
-  updateMyAvailability, 
-  getTimeOffList, 
-  createTimeOff, 
-  deleteTimeOff, 
-  getPublicSlots 
+import {
+  getMyAvailability,
+  updateMyAvailability,
+  getTimeOffList,
+  createTimeOff,
+  deleteTimeOff,
+  getPublicSlots
 } from '../controllers/availabilityController.js';
-import { protect } from '../middleware/authMiddleware.js';
+import { protect, authorizeRoles } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
-// Public endpoint for slot calculation
 router.get('/slots', getPublicSlots);
 
-// Protected routes for availability and time off management
 router.use(protect);
+router.use(authorizeRoles('interviewer', 'recruiter', 'admin'));
 router.get('/me', getMyAvailability);
 router.put('/me', updateMyAvailability);
 router.get('/time-off', getTimeOffList);

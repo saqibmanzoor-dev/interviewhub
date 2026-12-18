@@ -1,21 +1,20 @@
 import express from 'express';
-import { 
-  getEventTypes, 
-  createEventType, 
-  updateEventType, 
-  deleteEventType, 
-  getPublicEventType 
+import {
+  getEventTypes,
+  createEventType,
+  updateEventType,
+  deleteEventType,
+  getPublicEventType
 } from '../controllers/eventTypeController.js';
-import { protect } from '../middleware/authMiddleware.js';
+import { protect, authorizeRoles } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
-// Public routes for booking pages
 router.get('/public/:slug', getPublicEventType);
 router.get('/public/:username/:slug', getPublicEventType);
 
-// Protected routes for interviewers
 router.use(protect);
+router.use(authorizeRoles('interviewer', 'recruiter', 'admin'));
 router.get('/', getEventTypes);
 router.post('/', createEventType);
 router.put('/:id', updateEventType);

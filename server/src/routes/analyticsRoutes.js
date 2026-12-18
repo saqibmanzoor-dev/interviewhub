@@ -10,9 +10,11 @@ import { protect, authorizeRoles } from '../middleware/authMiddleware.js';
 const router = express.Router();
 
 router.use(protect);
+router.use(authorizeRoles('interviewer', 'recruiter', 'admin'));
+
 router.get('/overview', getOverview);
 router.get('/interviews', getInterviewTrends);
-router.get('/interviewers', authorizeRoles('recruiter', 'admin', 'interviewer'), getInterviewerWorkload);
+router.get('/interviewers', getInterviewerWorkload);
 router.get('/activity', getActivityStream);
 
 export default router;

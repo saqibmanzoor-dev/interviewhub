@@ -1,255 +1,306 @@
-import ChatMessage from '../models/ChatMessage.js';
+import mongoose from 'mongoose';
 import Interview from '../models/Interview.js';
+import ChatMessage from '../models/ChatMessage.js';
 import User from '../models/User.js';
+import { verifyAccessToken } from '../utils/token.js';
+import { sanitizeChallengeForUser } from '../controllers/challengeController.js';
 
-// In-memory room tracking: interviewId -> Map of socketId => { user, role, mediaState }
+// Map<canonicalMeetingCode, Map<socketId, { socketId, userId, name, role, mic, video }>>
 const interviewRooms = new Map();
+// Map<canonicalMeetingCode, { interviewObjectId: string }>
+const roomMeta = new Map();
 
 export function setupInterviewSockets(io) {
+  // Optional JWT authentication middleware on Socket.IO handshake
+  io.use(async (socket, next) => {
+    try {
+      const rawToken =
+        socket.handshake.auth?.token ||
+        (socket.handshake.headers?.authorization?.startsWith('Bearer ')
+          ? socket.handshake.headers.authorization.slice(7).trim()
+          : null);
+
+      if (typeof rawToken === 'string' && rawToken.trim()) {
+        const decoded = verifyAccessToken(rawToken.trim());
+        if (decoded?.id && mongoose.Types.ObjectId.isValid(decoded.id)) {
+          const user = await User.findById(decoded.id).select('-passwordHash');
+          if (user) {
+            socket.data.user = {
+              id: user._id.toString(),
+              name: user.name,
+              role: user.role
+            };
+          }
+        }
+      }
+    } catch {
+      // Guest candidates may still join by valid meetingCode
+      socket.data.user = null;
+    }
+    next();
+  });
+
   io.on('connection', (socket) => {
-    let currentInterviewId = null;
-    let currentUser = null;
+    let currentRoomCode = null;
+    let currentInterviewObjectId = null;
+    let currentParticipant = null;
 
-    socket.on('room:join', async ({ interviewId, user }) => {
+    const leaveCurrentRoom = () => {
+      if (!currentRoomCode) return;
+      socket.leave(currentRoomCode);
+      const roomMap = interviewRooms.get(currentRoomCode);
+      if (roomMap) {
+        roomMap.delete(socket.id);
+        socket.to(currentRoomCode).emit('room:participant-left', {
+          socketId: socket.id,
+          userId: currentParticipant?.userId,
+          participants: Array.from(roomMap.values())
+        });
+        if (roomMap.size === 0) {
+          interviewRooms.delete(currentRoomCode);
+          roomMeta.delete(currentRoomCode);
+        }
+      }
+      currentRoomCode = null;
+      currentInterviewObjectId = null;
+      currentParticipant = null;
+    };
+
+    const isStaffInRoom = () =>
+      Boolean(
+        socket.data.user &&
+        ['interviewer', 'recruiter', 'admin'].includes(socket.data.user.role)
+      );
+
+    socket.on('room:join', async (payload = {}) => {
       try {
-        const canonicalRoomId = (interviewId || '').trim().toLowerCase();
-        if (!canonicalRoomId) return;
+        const rawRoom = typeof payload?.interviewId === 'string' ? payload.interviewId.trim() : '';
+        if (!rawRoom) return;
 
-        currentInterviewId = canonicalRoomId;
-        const safeUser = user || {};
-        const safeUserId = safeUser.id || safeUser._id || ('guest_' + socket.id);
-        const safeName = safeUser.name || 'Participant';
-        const safeRole = safeUser.role || 'candidate';
-
-        currentUser = {
-          id: safeUserId,
-          name: safeName,
-          role: safeRole,
-          avatar: safeUser.avatar || ''
-        };
-
-        socket.join(canonicalRoomId);
-
-        if (!interviewRooms.has(canonicalRoomId)) {
-          interviewRooms.set(canonicalRoomId, new Map());
+        // Clean up any prior room membership before joining a new room
+        if (currentRoomCode) {
+          leaveCurrentRoom();
         }
 
-        const roomMap = interviewRooms.get(canonicalRoomId);
-        const participantInfo = {
+        const isObjectId = /^[0-9a-fA-F]{24}$/.test(rawRoom);
+        const interview = isObjectId
+          ? await Interview.findById(rawRoom).populate('challengeId')
+          : await Interview.findOne({ meetingCode: rawRoom.toLowerCase() }).populate('challengeId');
+
+        if (!interview) {
+          socket.emit('room:error', { message: 'Interview room not found.' });
+          return;
+        }
+
+        // Canonicalize room key to meetingCode so _id and meetingCode join the SAME room
+        const canonicalCode = (interview.meetingCode || interview._id.toString()).toLowerCase();
+        currentRoomCode = canonicalCode;
+        currentInterviewObjectId = interview._id.toString();
+
+        const authUser = socket.data.user;
+        const guestName =
+          typeof payload?.user?.name === 'string' && payload.user.name.trim()
+            ? payload.user.name.trim().slice(0, 80)
+            : 'Guest Candidate';
+
+        currentParticipant = {
           socketId: socket.id,
-          userId: safeUserId,
-          name: safeName,
-          email: safeUser.email || '',
-          role: safeRole,
-          avatar: safeUser.avatar || '',
-          mediaState: {
-            audioMuted: false,
-            videoOff: false,
-            screenSharing: false
-          }
+          userId: authUser?.id || `guest_${socket.id}`,
+          name: authUser?.name || guestName,
+          role: authUser?.role || 'candidate',
+          mic: true,
+          video: true
         };
 
-        roomMap.set(socket.id, participantInfo);
+        socket.join(canonicalCode);
 
-        // Emit current room state to joining participant immediately
-        const participants = Array.from(roomMap.values());
+        if (!interviewRooms.has(canonicalCode)) {
+          interviewRooms.set(canonicalCode, new Map());
+        }
+        roomMeta.set(canonicalCode, { interviewObjectId: currentInterviewObjectId });
+
+        const roomMap = interviewRooms.get(canonicalCode);
+        roomMap.set(socket.id, currentParticipant);
+
+        const participantsList = Array.from(roomMap.values());
+        const messages = await ChatMessage.find({ interviewId: interview._id })
+          .sort({ createdAt: 1 })
+          .limit(100)
+          .lean();
+
+        const sanitizedChallenge = interview.challengeId
+          ? sanitizeChallengeForUser(interview.challengeId, currentParticipant.role)
+          : null;
+
         socket.emit('room:state', {
-          participants,
-          activeCode: '',
-          activeLanguage: 'javascript',
-          challenge: null,
-          chats: []
+          roomCode: canonicalCode,
+          participants: participantsList,
+          activeCode: interview.activeCode || '',
+          activeLanguage: interview.activeLanguage || 'javascript',
+          challenge: sanitizedChallenge,
+          messages
         });
 
-        // Notify other participants in the room immediately
-        socket.to(canonicalRoomId).emit('room:participant-joined', participantInfo);
-        console.log(`[Socket] User ${safeName} joined room ${canonicalRoomId} (${participants.length} in room)`);
-
-        // Asynchronously populate challenge & chats if interview exists in DB
-        try {
-          const isObjectId = typeof interviewId === 'string' && interviewId.match(/^[0-9a-fA-F]{24}$/);
-          const query = isObjectId ? { _id: interviewId } : { meetingCode: canonicalRoomId };
-          const interview = await Interview.findOne(query).populate('challengeId').lean();
-
-          if (interview) {
-            const recentChats = await ChatMessage.find({ interviewId: interview._id })
-              .sort({ createdAt: -1 })
-              .limit(50)
-              .lean();
-
-            socket.emit('room:state', {
-              participants: Array.from(roomMap.values()),
-              activeCode: interview.activeCode || '',
-              activeLanguage: interview.activeLanguage || 'javascript',
-              challenge: interview.challengeId || null,
-              chats: (recentChats || []).reverse()
-            });
-          }
-        } catch (dbErr) {
-          // DB fetch error is non-fatal; participants remain connected
-          console.warn('[Socket DB Notice]', dbErr.message);
-        }
+        socket.to(canonicalCode).emit('room:participant-joined', {
+          participant: currentParticipant,
+          participants: participantsList
+        });
       } catch (err) {
-        console.error('[Socket Join Error]', err);
+        console.error('[Socket room:join Error]', err.message);
       }
     });
 
-    // WebRTC Signaling: Offer
-    socket.on('webrtc:offer', ({ targetSocketId, sdp }) => {
-      io.to(targetSocketId).emit('webrtc:offer', {
-        senderSocketId: socket.id,
-        sdp
-      });
-    });
+    // WebRTC signaling (strictly verified to be within the same room)
+    const forwardWebRtcSignal = (eventName, payload = {}) => {
+      if (!currentRoomCode) return;
+      const targetSocketId = typeof payload?.targetSocketId === 'string' ? payload.targetSocketId : '';
+      const roomMap = interviewRooms.get(currentRoomCode);
+      if (!targetSocketId || !roomMap || !roomMap.has(targetSocketId)) return;
 
-    // WebRTC Signaling: Answer
-    socket.on('webrtc:answer', ({ targetSocketId, sdp }) => {
-      io.to(targetSocketId).emit('webrtc:answer', {
-        senderSocketId: socket.id,
-        sdp
-      });
-    });
-
-    // WebRTC Signaling: ICE Candidate
-    socket.on('webrtc:ice-candidate', ({ targetSocketId, candidate }) => {
-      io.to(targetSocketId).emit('webrtc:ice-candidate', {
-        senderSocketId: socket.id,
-        candidate
-      });
-    });
-
-    // Media state change (mic, camera, screenshare)
-    socket.on('media:state-changed', (mediaState) => {
-      if (!currentInterviewId) return;
-      const roomMap = interviewRooms.get(currentInterviewId);
-      if (roomMap && roomMap.has(socket.id)) {
-        const participant = roomMap.get(socket.id);
-        participant.mediaState = { ...participant.mediaState, ...mediaState };
-        socket.to(currentInterviewId).emit('media:state-changed', {
-          socketId: socket.id,
-          userId: participant.userId,
-          mediaState: participant.mediaState
-        });
+      const forwardData = { senderSocketId: socket.id };
+      if (eventName === 'webrtc:ice-candidate') {
+        forwardData.candidate = payload.candidate;
+      } else {
+        forwardData.sdp = payload.sdp;
       }
+      io.to(targetSocketId).emit(eventName, forwardData);
+    };
+
+    socket.on('webrtc:offer', (payload) => forwardWebRtcSignal('webrtc:offer', payload));
+    socket.on('webrtc:answer', (payload) => forwardWebRtcSignal('webrtc:answer', payload));
+    socket.on('webrtc:ice-candidate', (payload) => forwardWebRtcSignal('webrtc:ice-candidate', payload));
+
+    socket.on('media:toggle', (payload = {}) => {
+      if (!currentRoomCode || !interviewRooms.has(currentRoomCode)) return;
+      const roomMap = interviewRooms.get(currentRoomCode);
+      const p = roomMap.get(socket.id);
+      if (!p) return;
+
+      if (typeof payload.mic === 'boolean') p.mic = payload.mic;
+      if (typeof payload.video === 'boolean') p.video = payload.video;
+      roomMap.set(socket.id, p);
+
+      socket.to(currentRoomCode).emit('media:state-updated', {
+        socketId: socket.id,
+        mic: p.mic,
+        video: p.video,
+        participants: Array.from(roomMap.values())
+      });
     });
 
-    // Real-Time Collaborative Editor: Code Sync
-    socket.on('editor:change', async ({ code, language }) => {
-      if (!currentInterviewId) return;
+    socket.on('editor:change', async (payload = {}) => {
+      if (!currentRoomCode || !currentInterviewObjectId) return;
+      const { code, language } = payload;
 
-      // Broadcast immediately to everyone else in room for low latency
-      socket.to(currentInterviewId).emit('editor:change', {
+      socket.to(currentRoomCode).emit('editor:update', {
         code,
         language,
-        senderSocketId: socket.id
+        senderId: currentParticipant?.userId,
+        senderName: currentParticipant?.name
       });
 
-      // Debounced or direct persistence to DB
-      if (code) {
-        try {
-          const isObjectId = typeof currentInterviewId === 'string' && currentInterviewId.match(/^[0-9a-fA-F]{24}$/);
-          const q = isObjectId ? { _id: currentInterviewId } : { meetingCode: currentInterviewId };
-          await Interview.findOneAndUpdate(q, {
-            activeCode: code,
-            ...(language ? { activeLanguage: language } : {})
-          });
-        } catch (e) {
-          // ignore transient save failures
-        }
+      const update = {};
+      if (typeof code === 'string') update.activeCode = code;
+      if (typeof language === 'string' && language.trim()) update.activeLanguage = language.trim();
+
+      if (Object.keys(update).length > 0) {
+        Interview.updateOne({ _id: currentInterviewObjectId }, { $set: update }).catch(() => {});
       }
     });
 
-    // Real-Time Editor Cursor
-    socket.on('editor:cursor', (cursorData) => {
-      if (!currentInterviewId) return;
-      socket.to(currentInterviewId).emit('editor:cursor', {
-        ...cursorData,
-        socketId: socket.id
+    socket.on('editor:cursor', (payload = {}) => {
+      if (!currentRoomCode) return;
+      socket.to(currentRoomCode).emit('editor:cursor-update', {
+        socketId: socket.id,
+        userId: currentParticipant?.userId,
+        name: currentParticipant?.name,
+        position: payload.position
       });
     });
 
-    // Switch Challenge
-    socket.on('editor:set-challenge', async ({ challengeId }) => {
-      if (!currentInterviewId) return;
+    // Only authenticated interviewers/recruiters/admins can switch the active challenge
+    socket.on('editor:set-challenge', async (payload = {}) => {
+      if (!currentRoomCode || !currentInterviewObjectId || !isStaffInRoom()) return;
+      const challengeId = payload?.challengeId;
+      if (challengeId !== null && !mongoose.Types.ObjectId.isValid(String(challengeId))) return;
+
       try {
-        const isObjectId = typeof currentInterviewId === 'string' && currentInterviewId.match(/^[0-9a-fA-F]{24}$/);
-        const q = isObjectId ? { _id: currentInterviewId } : { meetingCode: currentInterviewId };
-        const interview = await Interview.findOneAndUpdate(
-          q,
-          { challengeId },
+        const interview = await Interview.findByIdAndUpdate(
+          currentInterviewObjectId,
+          { challengeId: challengeId || null },
           { new: true }
         ).populate('challengeId');
 
-        if (interview) {
-          io.to(currentInterviewId).emit('editor:challenge-updated', {
-            challenge: interview.challengeId,
-            activeCode: interview.activeCode
-          });
+        if (!interview) return;
+
+        // Emit role-appropriate challenge payload to each participant in the room
+        const roomMap = interviewRooms.get(currentRoomCode);
+        if (roomMap) {
+          for (const [sid, p] of roomMap.entries()) {
+            io.to(sid).emit('editor:challenge-updated', {
+              challenge: interview.challengeId
+                ? sanitizeChallengeForUser(interview.challengeId, p.role)
+                : null,
+              activeCode: interview.activeCode
+            });
+          }
         }
-      } catch (e) {
-        console.error('[Set Challenge Error]', e);
+      } catch (err) {
+        console.error('[Socket set-challenge Error]', err.message);
       }
     });
 
-    // Code Run Output Broadcasting
-    socket.on('editor:run-result', (result) => {
-      if (!currentInterviewId) return;
-      io.to(currentInterviewId).emit('editor:run-result', {
+    socket.on('editor:run-result', (result = {}) => {
+      if (!currentRoomCode) return;
+      io.to(currentRoomCode).emit('editor:run-result', {
         ...result,
-        runnerName: currentUser?.name || 'Participant'
+        runnerName: currentParticipant?.name || 'Participant'
       });
     });
 
-    // Chat Message
-    socket.on('chat:message', async ({ message }) => {
-      if (!currentInterviewId || !currentUser || !message?.trim()) return;
+    socket.on('chat:message', async (payload = {}) => {
+      if (!currentRoomCode || !currentInterviewObjectId || !currentParticipant) return;
+      const rawMessage = typeof payload?.message === 'string' ? payload.message.trim() : '';
+      if (!rawMessage) return;
 
       try {
+        const senderObjectId = mongoose.Types.ObjectId.isValid(currentParticipant.userId)
+          ? currentParticipant.userId
+          : null;
+
         const chatRecord = await ChatMessage.create({
-          interviewId: currentInterviewId,
-          senderId: currentUser.id || currentUser._id,
-          senderName: currentUser.name,
-          senderRole: currentUser.role,
-          message: message.trim()
+          interviewId: currentInterviewObjectId,
+          senderId: senderObjectId,
+          senderClientId: currentParticipant.userId,
+          senderName: currentParticipant.name,
+          senderRole: currentParticipant.role,
+          message: rawMessage.slice(0, 2000)
         });
 
-        io.to(currentInterviewId).emit('chat:message', {
-          _id: chatRecord._id,
-          senderId: chatRecord.senderId,
+        io.to(currentRoomCode).emit('chat:message', {
+          _id: chatRecord._id.toString(),
+          senderId: chatRecord.senderId?.toString() || chatRecord.senderClientId,
           senderName: chatRecord.senderName,
           senderRole: chatRecord.senderRole,
           message: chatRecord.message,
           createdAt: chatRecord.createdAt
         });
       } catch (err) {
-        console.error('[Chat Save Error]', err);
+        console.error('[Socket chat:message Error]', err.message);
       }
     });
 
-    // Interview Ended
-    socket.on('interview:end', () => {
-      if (!currentInterviewId) return;
-      io.to(currentInterviewId).emit('interview:ended');
+    // Only authenticated staff can broadcast session termination
+    socket.on('interview:end', async () => {
+      if (!currentRoomCode || !currentInterviewObjectId || !isStaffInRoom()) return;
+      await Interview.updateOne(
+        { _id: currentInterviewObjectId, status: { $nin: ['completed', 'cancelled'] } },
+        { $set: { status: 'completed', actualEnd: new Date() } }
+      ).catch(() => {});
+      io.to(currentRoomCode).emit('interview:ended');
     });
 
-    // Disconnect handling
-    const handleLeave = () => {
-      if (currentInterviewId && interviewRooms.has(currentInterviewId)) {
-        const roomMap = interviewRooms.get(currentInterviewId);
-        roomMap.delete(socket.id);
-        socket.to(currentInterviewId).emit('room:participant-left', {
-          socketId: socket.id,
-          userId: currentUser?.id || currentUser?._id
-        });
-
-        if (roomMap.size === 0) {
-          interviewRooms.delete(currentInterviewId);
-        }
-        console.log(`[Socket] User ${currentUser?.name || socket.id} left interview ${currentInterviewId}`);
-      }
-    };
-
-    socket.on('room:leave', handleLeave);
-    socket.on('disconnect', handleLeave);
+    socket.on('room:leave', leaveCurrentRoom);
+    socket.on('disconnect', leaveCurrentRoom);
   });
 }

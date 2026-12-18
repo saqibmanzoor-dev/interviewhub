@@ -1,41 +1,73 @@
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
 import passport from 'passport';
 import User from '../models/User.js';
 import OTPChallenge from '../models/OTPChallenge.js';
 import AnalyticsEvent from '../models/AnalyticsEvent.js';
 import AuditLog from '../models/AuditLog.js';
-import { generateAccessToken, generateRefreshToken } from '../utils/token.js';
-import { sendOtpEmail } from '../services/emailService.js';
+import {
+  generateAccessToken,
+  generateRefreshToken,
+  verifyRefreshToken
+} from '../utils/token.js';
+import { sendOtpEmail, sendPasswordResetEmail } from '../services/emailService.js';
+import { getSafeClientUrl, serializeUser } from '../utils/security.js';
+
+const PUBLIC_SIGNUP_ROLES = ['candidate', 'interviewer', 'recruiter'];
+const ALL_ROLES = ['candidate', 'interviewer', 'recruiter', 'admin'];
+const VALID_OTP_PURPOSES = ['registration', 'login', 'password_reset'];
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+async function generateUniqueBookingSlug(name) {
+  const baseSlug =
+    String(name || 'user')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '') || 'user';
+  let bookingSlug = baseSlug;
+  let counter = 1;
+  while (await User.findOne({ bookingSlug })) {
+    bookingSlug = `${baseSlug}-${counter++}`;
+  }
+  return bookingSlug;
+}
 
 export async function register(req, res, next) {
   try {
-    const { name, email, password, role = 'candidate', title } = req.body;
+    const { name, email, password, role = 'candidate', title } = req.body || {};
 
-    if (!name || !email || !password) {
-      return res.status(400).json({ success: false, message: 'Please provide name, email, and password.' });
+    if (typeof name !== 'string' || typeof email !== 'string' || typeof password !== 'string') {
+      return res.status(400).json({ success: false, message: 'Please provide valid name, email, and password.' });
     }
 
-    const existingUser = await User.findOne({ email: email.toLowerCase() });
+    const cleanName = name.trim();
+    const cleanEmail = email.toLowerCase().trim();
+    if (!cleanName || !EMAIL_REGEX.test(cleanEmail)) {
+      return res.status(400).json({ success: false, message: 'Please provide a valid name and email address.' });
+    }
+    if (password.length < 6 || password.length > 128) {
+      return res.status(400).json({ success: false, message: 'Password must be between 6 and 128 characters.' });
+    }
+
+    const existingUser = await User.findOne({ email: cleanEmail });
     if (existingUser) {
       return res.status(400).json({ success: false, message: 'An account with this email already exists.' });
     }
 
-    const salt = await bcrypt.genSalt(10);
-    const passwordHash = await bcrypt.hash(password, salt);
-
-    const validRoles = ['candidate', 'interviewer', 'recruiter', 'admin'];
-    const assignedRole = validRoles.includes(role) ? role : 'candidate';
+    const passwordHash = await bcrypt.hash(password, 10);
+    const assignedRole =
+      typeof role === 'string' && PUBLIC_SIGNUP_ROLES.includes(role) ? role : 'candidate';
+    const bookingSlug = await generateUniqueBookingSlug(cleanName);
 
     const user = await User.create({
-      name,
-      email: email.toLowerCase(),
+      name: cleanName,
+      email: cleanEmail,
       passwordHash,
       role: assignedRole,
-      title: title || '',
-      avatar: req.body.avatar || '',
-      emailVerified: true
+      title: typeof title === 'string' ? title.trim() : '',
+      bookingSlug,
+      emailVerified: false
     });
 
     const accessToken = generateAccessToken(user);
@@ -44,155 +76,164 @@ export async function register(req, res, next) {
     await AnalyticsEvent.create({
       actorId: user._id,
       eventType: 'user_registered',
-      metadata: { role: user.role, email: user.email }
-    });
+      metadata: { role: user.role }
+    }).catch(() => {});
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: 'Registration successful.',
       data: {
         token: accessToken,
         refreshToken,
-        user: {
-          id: user._id,
-          name: user.name,
-          email: user.email,
-          role: user.role,
-          title: user.title,
-          avatar: user.avatar,
-          organizationId: user.organizationId
-        }
+        user: serializeUser(user)
       }
     });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
-/**
- * Step 1 of OTP Registration: Validates input, generates 6-digit OTP, stores hash, sends email
- */
 export async function requestRegisterOtp(req, res, next) {
   try {
-    const { name, email, password, role = 'candidate', title } = req.body;
+    const { name, email, password, role = 'candidate', title } = req.body || {};
 
-    if (!name || !email || !password) {
-      return res.status(400).json({ success: false, message: 'Please provide name, email, and password.' });
+    if (typeof name !== 'string' || typeof email !== 'string' || typeof password !== 'string') {
+      return res.status(400).json({ success: false, message: 'Please provide valid name, email, and password.' });
     }
 
+    const cleanName = name.trim();
     const cleanEmail = email.toLowerCase().trim();
+    if (!cleanName || !EMAIL_REGEX.test(cleanEmail)) {
+      return res.status(400).json({ success: false, message: 'Please provide a valid name and email address.' });
+    }
+    if (password.length < 6 || password.length > 128) {
+      return res.status(400).json({ success: false, message: 'Password must be between 6 and 128 characters.' });
+    }
+
     const existing = await User.findOne({ email: cleanEmail });
     if (existing) {
       return res.status(400).json({ success: false, message: 'An account with this email already exists.' });
     }
 
-    // Rate limit OTP requests (cooldown 60s)
     const recentChallenge = await OTPChallenge.findOne({
       email: cleanEmail,
       purpose: 'registration',
-      createdAt: { $gt: new Date(Date.now() - 60000) }
+      createdAt: { $gt: new Date(Date.now() - 60_000) }
     });
     if (recentChallenge) {
       return res.status(429).json({ success: false, message: 'Please wait 60 seconds before requesting a new code.' });
     }
 
-    // Generate cryptographically secure 6-digit OTP
-    const rawOtp = crypto.randomInt(100000, 999999).toString();
+    const rawOtp = crypto.randomInt(100000, 1000000).toString();
     const otpHash = crypto.createHash('sha256').update(rawOtp).digest('hex');
 
-    // Invalidate existing registration OTPs for this email
     await OTPChallenge.deleteMany({ email: cleanEmail, purpose: 'registration' });
 
-    // Salt and hash password temporarily stored in metadata so verification can create user
-    const salt = await bcrypt.genSalt(10);
-    const passwordHash = await bcrypt.hash(password, salt);
+    const passwordHash = await bcrypt.hash(password, 10);
+    const assignedRole =
+      typeof role === 'string' && PUBLIC_SIGNUP_ROLES.includes(role) ? role : 'candidate';
 
     await OTPChallenge.create({
       email: cleanEmail,
       otpHash,
       purpose: 'registration',
-      expiresAt: new Date(Date.now() + 10 * 60 * 1000), // 10 minutes
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
       metadata: {
-        name: name.trim(),
+        name: cleanName,
         passwordHash,
-        role: ['candidate', 'interviewer', 'recruiter', 'admin'].includes(role) ? role : 'candidate',
-        title: title || ''
+        role: assignedRole,
+        title: typeof title === 'string' ? title.trim() : ''
       }
     });
 
-    await sendOtpEmail({
+    const mailResult = await sendOtpEmail({
       recipientEmail: cleanEmail,
-      recipientName: name,
+      recipientName: cleanName,
       otpCode: rawOtp,
       purpose: 'registration',
       expiresInMinutes: 10
     });
 
-    res.json({
+    if (!mailResult.success) {
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to dispatch verification email right now. Please try again shortly.'
+      });
+    }
+
+    return res.json({
       success: true,
       message: `A 6-digit verification code has been dispatched to ${cleanEmail}.`
     });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
-/**
- * Step 2 of OTP Registration: Verifies OTP code, provisions user account, and signs in
- */
 export async function verifyRegisterOtp(req, res, next) {
   try {
-    const { email, otp } = req.body;
-    if (!email || !otp) {
+    const { email, otp } = req.body || {};
+    if (typeof email !== 'string' || typeof otp !== 'string') {
       return res.status(400).json({ success: false, message: 'Email and verification code are required.' });
     }
 
     const cleanEmail = email.toLowerCase().trim();
-    const challenge = await OTPChallenge.findOne({
-      email: cleanEmail,
-      purpose: 'registration',
-      isUsed: false,
-      expiresAt: { $gt: new Date() }
-    });
+    const cleanOtp = otp.trim();
+    if (!cleanEmail || !/^\d{6}$/.test(cleanOtp)) {
+      return res.status(400).json({ success: false, message: 'Please provide a valid 6-digit verification code.' });
+    }
+
+    // Atomically increment attempts before verifying to prevent concurrent brute-force races
+    const challenge = await OTPChallenge.findOneAndUpdate(
+      {
+        email: cleanEmail,
+        purpose: 'registration',
+        isUsed: false,
+        expiresAt: { $gt: new Date() },
+        $expr: { $lt: ['$attempts', '$maxAttempts'] }
+      },
+      { $inc: { attempts: 1 } },
+      { new: true }
+    );
 
     if (!challenge) {
-      return res.status(400).json({ success: false, message: 'Verification code has expired or is invalid. Please request a new one.' });
+      return res.status(400).json({
+        success: false,
+        message: 'Verification code is invalid, expired, or has exceeded maximum attempts.'
+      });
     }
 
-    if (challenge.attempts >= challenge.maxAttempts) {
-      await OTPChallenge.deleteOne({ _id: challenge._id });
-      return res.status(429).json({ success: false, message: 'Maximum verification attempts exceeded. Please request a new code.' });
-    }
-
-    const inputHash = crypto.createHash('sha256').update(otp.trim()).digest('hex');
-    const isMatch = crypto.timingSafeEqual(Buffer.from(inputHash), Buffer.from(challenge.otpHash));
+    const inputHash = crypto.createHash('sha256').update(cleanOtp).digest('hex');
+    const a = Buffer.from(inputHash, 'hex');
+    const b = Buffer.from(challenge.otpHash, 'hex');
+    const isMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
 
     if (!isMatch) {
-      challenge.attempts += 1;
-      await challenge.save();
+      if (challenge.attempts >= challenge.maxAttempts) {
+        await OTPChallenge.deleteOne({ _id: challenge._id });
+      }
       return res.status(400).json({ success: false, message: 'Incorrect verification code. Please check and try again.' });
     }
 
-    // Mark challenge as used
-    challenge.isUsed = true;
-    await challenge.save();
+    // Atomically mark used so concurrent replays of the correct OTP cannot run twice
+    const consumed = await OTPChallenge.findOneAndUpdate(
+      { _id: challenge._id, isUsed: false },
+      { $set: { isUsed: true } },
+      { new: true }
+    );
+    if (!consumed) {
+      return res.status(400).json({ success: false, message: 'Verification code has already been used.' });
+    }
 
-    const { name, passwordHash, role, title } = challenge.metadata;
+    const { name, passwordHash, role, title } = challenge.metadata || {};
     let user = await User.findOne({ email: cleanEmail });
     if (!user) {
-      // Auto-assign unique bookingSlug based on name
-      const baseSlug = name.toLowerCase().replace(/[^a-z0-9]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'user';
-      let bookingSlug = baseSlug;
-      let counter = 1;
-      while (await User.findOne({ bookingSlug })) {
-        bookingSlug = `${baseSlug}-${counter++}`;
-      }
-
+      const bookingSlug = await generateUniqueBookingSlug(name || cleanEmail.split('@')[0]);
       user = await User.create({
-        name,
+        name: name || cleanEmail.split('@')[0],
         email: cleanEmail,
         passwordHash,
-        role: role || 'candidate',
+        role: PUBLIC_SIGNUP_ROLES.includes(role) ? role : 'candidate',
         title: title || '',
         bookingSlug,
         emailVerified: true
@@ -211,49 +252,51 @@ export async function verifyRegisterOtp(req, res, next) {
       resourceType: 'User',
       resourceId: user._id.toString(),
       details: { email: cleanEmail }
-    });
+    }).catch(() => {});
 
-    res.json({
+    return res.json({
       success: true,
       message: 'Email successfully verified! Welcome to InterviewHub.',
       data: {
         token: accessToken,
         refreshToken,
-        user: {
-          id: user._id,
-          name: user.name,
-          email: user.email,
-          role: user.role,
-          title: user.title,
-          avatar: user.avatar,
-          bookingSlug: user.bookingSlug,
-          organizationId: user.organizationId
-        }
+        user: serializeUser(user)
       }
     });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
-/**
- * Resend OTP Code
- */
 export async function resendOtp(req, res, next) {
   try {
-    const { email, purpose = 'registration' } = req.body;
-    if (!email) {
-      return res.status(400).json({ success: false, message: 'Please provide your email address.' });
+    const { email, purpose = 'registration' } = req.body || {};
+    if (typeof email !== 'string' || !EMAIL_REGEX.test(email.trim())) {
+      return res.status(400).json({ success: false, message: 'Please provide a valid email address.' });
+    }
+    if (typeof purpose !== 'string' || !VALID_OTP_PURPOSES.includes(purpose)) {
+      return res.status(400).json({ success: false, message: 'Invalid verification purpose.' });
     }
 
     const cleanEmail = email.toLowerCase().trim();
     const existingChallenge = await OTPChallenge.findOne({ email: cleanEmail, purpose });
 
-    if (!existingChallenge && purpose === 'registration') {
-      return res.status(400).json({ success: false, message: 'No pending registration found for this email. Please register first.' });
+    if (purpose === 'registration' && !existingChallenge) {
+      return res.status(400).json({ success: false, message: 'No pending registration found for this email.' });
     }
 
-    const rawOtp = crypto.randomInt(100000, 999999).toString();
+    if (purpose !== 'registration') {
+      const user = await User.findOne({ email: cleanEmail });
+      if (!user) {
+        return res.json({ success: true, message: 'If an account exists for this email, a new code has been sent.' });
+      }
+    }
+
+    if (existingChallenge && Date.now() - existingChallenge.createdAt.getTime() < 60_000) {
+      return res.status(429).json({ success: false, message: 'Please wait 60 seconds before requesting a new code.' });
+    }
+
+    const rawOtp = crypto.randomInt(100000, 1000000).toString();
     const otpHash = crypto.createHash('sha256').update(rawOtp).digest('hex');
 
     await OTPChallenge.deleteMany({ email: cleanEmail, purpose });
@@ -265,7 +308,7 @@ export async function resendOtp(req, res, next) {
       metadata: existingChallenge?.metadata || {}
     });
 
-    await sendOtpEmail({
+    const mailResult = await sendOtpEmail({
       recipientEmail: cleanEmail,
       recipientName: existingChallenge?.metadata?.name || 'User',
       otpCode: rawOtp,
@@ -273,21 +316,27 @@ export async function resendOtp(req, res, next) {
       expiresInMinutes: 10
     });
 
-    res.json({ success: true, message: `New verification code dispatched to ${cleanEmail}.` });
+    if (!mailResult.success) {
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to dispatch verification email right now.'
+      });
+    }
+
+    return res.json({ success: true, message: `New verification code dispatched to ${cleanEmail}.` });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
-
 export async function login(req, res, next) {
   try {
-    const { email, password } = req.body;
-    if (!email || !password) {
+    const { email, password } = req.body || {};
+    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
       return res.status(400).json({ success: false, message: 'Please provide email and password.' });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() });
+    const user = await User.findOne({ email: email.toLowerCase().trim() }).select('+passwordHash');
     if (!user || !user.passwordHash) {
       return res.status(401).json({ success: false, message: 'Invalid email or password.' });
     }
@@ -304,34 +353,36 @@ export async function login(req, res, next) {
       actorId: user._id,
       eventType: 'user_logged_in',
       metadata: { role: user.role }
-    });
+    }).catch(() => {});
 
-    res.json({
+    return res.json({
       success: true,
       message: 'Login successful.',
       data: {
         token: accessToken,
         refreshToken,
-        user: {
-          id: user._id,
-          name: user.name,
-          email: user.email,
-          role: user.role,
-          title: user.title,
-          avatar: user.avatar,
-          organizationId: user.organizationId
-        }
+        user: serializeUser(user)
       }
     });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
-// Quick demo login for testing without manual credentials
 export async function demoLogin(req, res, next) {
   try {
-    const { role = 'candidate' } = req.body;
+    if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DEMO_LOGIN !== 'true') {
+      return res.status(403).json({
+        success: false,
+        message: 'Demo login is disabled in production.'
+      });
+    }
+
+    const { role = 'candidate' } = req.body || {};
+    if (typeof role !== 'string' || !ALL_ROLES.includes(role)) {
+      return res.status(400).json({ success: false, message: 'Invalid demo role.' });
+    }
+
     const user = await User.findOne({ role }).sort({ createdAt: 1 });
     if (!user) {
       return res.status(404).json({ success: false, message: `No demo user found for role: ${role}` });
@@ -340,298 +391,233 @@ export async function demoLogin(req, res, next) {
     const accessToken = generateAccessToken(user);
     const refreshToken = generateRefreshToken(user);
 
-    res.json({
+    return res.json({
       success: true,
       message: `Logged in as demo ${role}`,
       data: {
         token: accessToken,
         refreshToken,
-        user: {
-          id: user._id,
-          name: user.name,
-          email: user.email,
-          role: user.role,
-          title: user.title,
-          avatar: user.avatar,
-          organizationId: user.organizationId
-        }
+        user: serializeUser(user)
       }
     });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
 export async function getMe(req, res, next) {
   try {
-    res.json({
+    return res.json({
       success: true,
       data: {
-        user: req.user
+        user: serializeUser(req.user)
       }
     });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
-// Real Google OAuth 2.0 Flow & Direct Google Account Sign-In
+/**
+ * Verifies a Google ID Token (credential) from Google Identity Services,
+ * or initiates Passport Google OAuth 2.0 when configured.
+ * Never trusts raw unverified email addresses and never escalates user roles.
+ */
 export async function googleAuth(req, res, next) {
   try {
-    const clientUrl = process.env.CLIENT_URL || req.headers.origin || `${req.protocol}://${req.hostname}:5173`;
-    const emailParam = req.query.email || req.body?.email;
-    const nameParam = req.query.name || req.body?.name;
-    const roleParam = req.query.role || req.body?.role;
+    const credential = req.body?.credential;
 
-    // Direct Google authentication with user's own email and name
-    if (emailParam) {
-      const email = emailParam.trim().toLowerCase();
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (!emailRegex.test(email)) {
-        if (req.method === 'POST') {
-          return res.status(400).json({ success: false, message: 'Please provide a valid Google email address.' });
-        }
-        return res.redirect(`${clientUrl}/auth/callback?error=${encodeURIComponent('Please provide a valid Google email address.')}`);
+    if (typeof credential === 'string' && credential.trim()) {
+      const configuredClientId = process.env.GOOGLE_CLIENT_ID?.trim();
+      const verifyUrl = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential.trim())}`;
+      const googleRes = await fetch(verifyUrl);
+
+      if (!googleRes.ok) {
+        return res.status(401).json({ success: false, message: 'Invalid or expired Google credential.' });
       }
 
-      const validRoles = ['candidate', 'interviewer', 'recruiter', 'admin'];
-      const role = validRoles.includes(roleParam) ? roleParam : 'admin';
-      const name = (nameParam || email.split('@')[0]).trim();
+      const payload = await googleRes.json();
+      if (configuredClientId && payload.aud !== configuredClientId) {
+        return res.status(401).json({ success: false, message: 'Google token audience mismatch.' });
+      }
+      if (payload.email_verified !== 'true' && payload.email_verified !== true) {
+        return res.status(401).json({ success: false, message: 'Google account email is not verified.' });
+      }
+
+      const email = String(payload.email || '').toLowerCase().trim();
+      if (!EMAIL_REGEX.test(email)) {
+        return res.status(400).json({ success: false, message: 'Invalid Google profile email.' });
+      }
 
       let user = await User.findOne({ email });
       if (!user) {
+        const displayName = String(payload.name || email.split('@')[0]).trim();
+        const bookingSlug = await generateUniqueBookingSlug(displayName);
         user = await User.create({
-          name,
+          name: displayName,
           email,
-          role,
-          title: req.body?.title || req.query?.title || '',
-          avatar: req.body?.avatar || req.query?.avatar || '',
+          role: 'candidate',
+          avatar: typeof payload.picture === 'string' ? payload.picture : '',
+          bookingSlug,
           emailVerified: true,
-          authProviders: [{ provider: 'google', providerUserId: email }]
-        });
-      } else if (role && user.role !== role) {
-        user.role = role;
-        await user.save();
-      }
-
-      const token = generateAccessToken(user);
-
-      if (req.method === 'POST') {
-        return res.json({
-          success: true,
-          message: 'Authenticated successfully with Google.',
-          data: {
-            token,
-            user: {
-              id: user._id,
-              name: user.name,
-              email: user.email,
-              role: user.role,
-              avatar: user.avatar,
-              title: user.title
-            }
-          }
+          authProviders: [{ provider: 'google', providerUserId: String(payload.sub || email) }]
         });
       }
 
-      return res.redirect(`${clientUrl}/auth/callback?token=${token}&role=${user.role}&name=${encodeURIComponent(user.name)}`);
+      const accessToken = generateAccessToken(user);
+      const refreshToken = generateRefreshToken(user);
+
+      return res.json({
+        success: true,
+        message: 'Authenticated successfully with Google.',
+        data: {
+          token: accessToken,
+          refreshToken,
+          user: serializeUser(user)
+        }
+      });
     }
 
-    // Use Passport.js Google OAuth Strategy if configured
-    if (passport._strategies && passport._strategies.google) {
-      const targetRole = roleParam || 'admin';
+    if (req.method === 'GET' && passport._strategies?.google) {
       return passport.authenticate('google', {
         scope: ['profile', 'email'],
-        state: targetRole,
         prompt: 'select_account',
         session: false
       })(req, res, next);
     }
 
-    const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
-    const callbackUrl = process.env.GOOGLE_CALLBACK_URL || `${req.protocol}://${req.get('host')}/api/v1/auth/google/callback`;
-
-    // Verify Google OAuth Client ID is provided
-    if (!clientId) {
-      if (req.method === 'POST') {
-        return res.status(400).json({
-          success: false,
-          message: 'Passport Google OAuth requires GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET. Enter your Google email directly or set env variables.'
-        });
-      }
-      return res.redirect(`${clientUrl}/auth/callback?error=${encodeURIComponent('Passport Google OAuth credentials not configured in server/.env. Enter your Google email directly in the sign-in modal.')}`);
-    }
-
-    // Direct redirect to genuine Google accounts OAuth 2.0 consent screen
-    const googleUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(callbackUrl)}&response_type=code&scope=openid%20profile%20email&access_type=offline&prompt=select_account`;
-    return res.redirect(googleUrl);
+    return res.status(400).json({
+      success: false,
+      message: 'Google OAuth requires a verified Google ID token or configured Google OAuth credentials.'
+    });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
-// Google OAuth 2.0 Callback Handler
 export async function googleCallback(req, res, next) {
-  const clientUrl = process.env.CLIENT_URL || req.headers.origin || `${req.protocol}://${req.hostname}:5173`;
+  const clientUrl = getSafeClientUrl();
 
-  // Delegate callback authentication to Passport.js if Google strategy is active
-  if (passport._strategies && passport._strategies.google) {
-    return passport.authenticate('google', { session: false }, (err, user, info) => {
+  if (passport._strategies?.google) {
+    return passport.authenticate('google', { session: false }, (err, user) => {
       if (err || !user) {
-        const errorMsg = err?.message || info?.message || 'Passport authentication with Google failed';
-        return res.redirect(`${clientUrl}/auth/callback?error=${encodeURIComponent(errorMsg)}`);
+        return res.redirect(`${clientUrl}/login?error=${encodeURIComponent(err?.message || 'Google authentication failed')}`);
       }
-
       const token = generateAccessToken(user);
-      return res.redirect(`${clientUrl}/auth/callback?token=${token}&role=${user.role}&name=${encodeURIComponent(user.name)}`);
+      // Pass short-lived token in URL fragment (#) so it is never sent in server logs or Referer headers
+      return res.redirect(`${clientUrl}/auth/callback#token=${encodeURIComponent(token)}`);
     })(req, res, next);
   }
 
-  try {
-    const { code, error } = req.query;
-
-    if (error) {
-      return res.redirect(`${clientUrl}/auth/callback?error=${encodeURIComponent(error)}`);
-    }
-
-    if (!code) {
-      return res.redirect(`${clientUrl}/auth/callback?error=${encodeURIComponent('No authorization code received from Google')}`);
-    }
-
-    const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
-    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
-    const redirectUri = process.env.GOOGLE_CALLBACK_URL || `${req.protocol}://${req.get('host')}/api/v1/auth/google/callback`;
-
-    if (!clientId || !clientSecret) {
-      return res.redirect(`${clientUrl}/auth/callback?error=${encodeURIComponent('Missing GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET in server/.env')}`);
-    }
-
-    // Exchange auth code for access token with Google
-    const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        code,
-        client_id: clientId,
-        client_secret: clientSecret,
-        redirect_uri: redirectUri,
-        grant_type: 'authorization_code'
-      })
-    });
-
-    const tokenData = await tokenResponse.json();
-    if (!tokenResponse.ok) {
-      console.error('Google OAuth token exchange error:', tokenData);
-      return res.redirect(`${clientUrl}/auth/callback?error=${encodeURIComponent(tokenData.error_description || tokenData.error || 'Google token exchange failed')}`);
-    }
-
-    // Fetch verified profile from Google UserInfo API
-    const profileResponse = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-      headers: { Authorization: `Bearer ${tokenData.access_token}` }
-    });
-    const profile = await profileResponse.json();
-
-    if (!profile.email) {
-      return res.redirect(`${clientUrl}/auth/callback?error=${encodeURIComponent('Unable to retrieve verified email from Google account')}`);
-    }
-
-    let user = await User.findOne({ email: profile.email.toLowerCase() });
-    const targetRole = req.query?.role || 'admin';
-    if (!user) {
-      user = await User.create({
-        name: profile.name || profile.email.split('@')[0],
-        email: profile.email.toLowerCase(),
-        role: targetRole,
-        title: '',
-        avatar: profile.picture || '',
-        emailVerified: Boolean(profile.email_verified),
-        authProviders: [{ provider: 'google', providerUserId: profile.sub }]
-      });
-    } else if (targetRole && user.role !== targetRole) {
-      user.role = targetRole;
-      await user.save();
-    }
-
-    const token = generateAccessToken(user);
-    res.redirect(`${clientUrl}/auth/callback?token=${token}&role=${user.role}&name=${encodeURIComponent(user.name)}`);
-  } catch (err) {
-    console.error('Google Callback Exception:', err);
-    res.redirect(`${clientUrl}/auth/callback?error=${encodeURIComponent(err.message)}`);
-  }
+  return res.redirect(`${clientUrl}/login?error=${encodeURIComponent('Google OAuth is not configured on this server.')}`);
 }
 
-export async function logout(req, res) {
-  res.json({ success: true, message: 'Logged out successfully.' });
+export async function logout(_req, res) {
+  return res.json({ success: true, message: 'Logged out successfully.' });
 }
 
 export async function forgotPassword(req, res, next) {
   try {
-    const { email } = req.body;
-    if (!email) {
-      return res.status(400).json({ success: false, message: 'Please provide an email address.' });
+    const { email } = req.body || {};
+    if (typeof email !== 'string' || !EMAIL_REGEX.test(email.trim())) {
+      return res.status(400).json({ success: false, message: 'Please provide a valid email address.' });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() });
+    const cleanEmail = email.toLowerCase().trim();
+    const user = await User.findOne({ email: cleanEmail });
+
+    // Always return identical message to prevent account enumeration
+    const genericMessage = 'If an account exists with this email, password reset instructions have been sent.';
+
     if (!user) {
-      // Don't leak user existence
-      return res.json({ success: true, message: 'If an account exists with this email, password reset instructions have been sent.' });
+      return res.json({ success: true, message: genericMessage });
     }
 
-    // In local development / test mode, we generate a reset token and return it or dispatch email
-    const resetToken = 'reset_' + Math.random().toString(36).substring(2, 15);
-    res.json({
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+
+    user.passwordResetTokenHash = tokenHash;
+    user.passwordResetExpiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+    await user.save();
+
+    await sendPasswordResetEmail({
+      recipientEmail: cleanEmail,
+      recipientName: user.name,
+      resetToken: rawToken,
+      expiresInMinutes: 60
+    });
+
+    return res.json({
       success: true,
-      message: 'Password reset link sent to your registered email address.',
-      data: { resetToken }
+      message: genericMessage,
+      ...(process.env.NODE_ENV === 'test' ? { data: { resetToken: rawToken } } : {})
     });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
 export async function resetPassword(req, res, next) {
   try {
-    const { token, newPassword, email } = req.body;
-    if (!newPassword || newPassword.length < 6) {
-      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters long.' });
+    const { token, newPassword, email } = req.body || {};
+
+    if (typeof token !== 'string' || !token.trim()) {
+      return res.status(400).json({ success: false, message: 'A valid password reset token is required.' });
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 6 || newPassword.length > 128) {
+      return res.status(400).json({ success: false, message: 'Password must be between 6 and 128 characters.' });
     }
 
-    const query = email ? { email: email.toLowerCase() } : {};
-    const user = await User.findOne(query);
+    const tokenHash = crypto.createHash('sha256').update(token.trim()).digest('hex');
+    const query = {
+      passwordResetTokenHash: tokenHash,
+      passwordResetExpiresAt: { $gt: new Date() }
+    };
+    if (typeof email === 'string' && email.trim()) {
+      query.email = email.toLowerCase().trim();
+    }
+
+    const user = await User.findOne(query).select('+passwordResetTokenHash +passwordResetExpiresAt');
     if (!user) {
       return res.status(400).json({ success: false, message: 'Invalid or expired password reset token.' });
     }
 
-    const salt = await bcrypt.genSalt(10);
-    user.passwordHash = await bcrypt.hash(newPassword, salt);
+    user.passwordHash = await bcrypt.hash(newPassword, 10);
+    user.passwordResetTokenHash = null;
+    user.passwordResetExpiresAt = null;
     await user.save();
 
-    res.json({ success: true, message: 'Password has been reset successfully. You may now log in with your new credentials.' });
+    return res.json({
+      success: true,
+      message: 'Password has been reset successfully. You may now log in with your new credentials.'
+    });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 }
 
-export async function refreshToken(req, res, next) {
+export async function refreshToken(req, res) {
   try {
-    const { refreshToken: rToken } = req.body;
-    if (!rToken) {
+    const { refreshToken: rToken } = req.body || {};
+    if (typeof rToken !== 'string' || !rToken.trim()) {
       return res.status(400).json({ success: false, message: 'Refresh token is required.' });
     }
 
-    const secret = process.env.JWT_REFRESH_SECRET || 'interviewhub_jwt_refresh_secret_key_prod_fallback';
-    const decoded = jwt.verify(rToken, secret);
+    const decoded = verifyRefreshToken(rToken.trim());
     const user = await User.findById(decoded.id);
     if (!user) {
       return res.status(401).json({ success: false, message: 'Invalid refresh token.' });
     }
 
     const newAccessToken = generateAccessToken(user);
-    res.json({
+    return res.json({
       success: true,
-      data: { token: newAccessToken }
+      data: {
+        token: newAccessToken,
+        user: serializeUser(user)
+      }
     });
-  } catch (err) {
-    return res.status(401).json({ success: false, message: 'Expired or invalid refresh token.' });
+  } catch {
+    return res.status(401).json({ success: false, message: 'Invalid or expired refresh token.' });
   }
 }

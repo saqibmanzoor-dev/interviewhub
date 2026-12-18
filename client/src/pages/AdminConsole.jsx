@@ -1,303 +1,165 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  ShieldCheck, 
-  Users, 
-  Activity, 
-  Calendar, 
-  FileText, 
-  AlertTriangle, 
-  CheckCircle2, 
-  Search,
-  RefreshCw,
-  Server
-} from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Search } from 'lucide-react';
+import { toast } from 'sonner';
 import api from '../services/api';
-import { useAuthStore } from '../store/authStore';
+import { Badge, Card, PageHeader, Skeleton } from '../components/ui';
 
 export default function AdminConsole() {
-  const { user } = useAuthStore();
   const [overview, setOverview] = useState(null);
-  const [usersList, setUsersList] = useState([]);
-  const [auditLogs, setAuditLogs] = useState([]);
+  const [users, setUsers] = useState([]);
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
-  const [roleFilter, setRoleFilter] = useState('');
-  const [activeTab, setActiveTab] = useState('users'); // 'users' | 'audits' | 'system'
+  const [error, setError] = useState('');
 
-  useEffect(() => {
-    fetchAdminData();
-  }, [roleFilter]);
-
-  async function fetchAdminData() {
+  async function load() {
     setLoading(true);
+    setError('');
     try {
-      const [ovRes, uRes, aRes] = await Promise.all([
+      const [ovRes, usersRes] = await Promise.all([
         api.get('/admin/overview'),
-        api.get(`/admin/users?role=${roleFilter}`),
-        api.get('/admin/audit-logs')
+        api.get('/admin/users')
       ]);
-
-      setOverview(ovRes.data?.data);
-      setUsersList(uRes.data?.data || []);
-      setAuditLogs(aRes.data?.data || []);
+      setOverview(ovRes.data?.data || null);
+      setUsers(usersRes.data?.data || []);
     } catch (err) {
-      console.error('Failed to load admin data:', err);
+      setError(err.response?.data?.message || 'Admin access required.');
     } finally {
       setLoading(false);
     }
   }
 
-  const handleRoleChange = async (userId, newRole) => {
-    try {
-      await api.patch(`/admin/users/${userId}/role`, { role: newRole });
-      setUsersList(usersList.map(u => u._id === userId ? { ...u, role: newRole } : u));
-    } catch (err) {
-      alert('Failed to update user role.');
-    }
-  };
+  useEffect(() => {
+    load();
+  }, []);
 
-  const filteredUsers = usersList.filter(u => 
-    u.name?.toLowerCase().includes(search.toLowerCase()) || 
-    u.email?.toLowerCase().includes(search.toLowerCase())
-  );
+  async function handleRoleChange(userId, nextRole) {
+    try {
+      const res = await api.patch(`/admin/users/${userId}/role`, { role: nextRole });
+      setUsers((prev) => prev.map((u) => (u._id === userId ? res.data.data : u)));
+      toast.success(`Role updated to ${nextRole}`);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to update role.');
+    }
+  }
+
+  const filteredUsers = users.filter((u) => {
+    const q = search.trim().toLowerCase();
+    return !q || u.name?.toLowerCase().includes(q) || u.email?.toLowerCase().includes(q);
+  });
+
+  if (error) {
+    return (
+      <Card>
+        <p className="text-sm text-rose-400">{error}</p>
+      </Card>
+    );
+  }
 
   return (
-    <div className="min-h-screen bg-[#0B0F19] text-slate-100 py-10 px-4 sm:px-6 lg:px-8">
-      <div className="max-w-7xl mx-auto">
-        
-        {/* Top Header */}
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 mb-8 pb-6 border-b border-slate-800">
-          <div>
-            <div className="flex items-center gap-2 mb-1">
-              <span className="w-2.5 h-2.5 rounded-full bg-purple-400 animate-pulse" />
-              <span className="text-[11px] font-bold uppercase tracking-wider text-purple-400">Security & Operational Controls</span>
-            </div>
-            <h1 className="text-2xl sm:text-3xl font-extrabold text-white">Administrator Console</h1>
-            <p className="text-xs sm:text-sm text-slate-400 mt-1">
-              Manage accounts, role assignments, audit logs, and inspect real-time system health.
-            </p>
-          </div>
+    <div className="space-y-6">
+      <PageHeader
+        title="Admin Console"
+        description="System health, user role controls, and security audit trail."
+        actions={
+          overview?.systemHealth && (
+            <Badge variant={overview.systemHealth.database === 'healthy' ? 'emerald' : 'rose'}>
+              DB: {overview.systemHealth.database} · {overview.systemHealth.memoryUsageMb} MB
+            </Badge>
+          )
+        }
+      />
 
-          <button
-            onClick={fetchAdminData}
-            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold border border-slate-700 transition-colors flex items-center gap-1.5"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh State
-          </button>
-        </div>
-
-        {/* Metrics Grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-5 shadow-sm">
-            <div className="flex items-center justify-between text-slate-400 text-xs mb-2">
-              <span>Total User Accounts</span>
-              <Users className="w-4 h-4 text-blue-400" />
-            </div>
-            <div className="text-2xl font-extrabold text-white">
-              {overview?.metrics?.totalUsers ?? '—'}
-            </div>
-            <span className="text-[11px] text-slate-500 mt-1 block">Active across platform</span>
-          </div>
-
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-5 shadow-sm">
-            <div className="flex items-center justify-between text-slate-400 text-xs mb-2">
-              <span>Total Scheduled Sessions</span>
-              <Calendar className="w-4 h-4 text-emerald-400" />
-            </div>
-            <div className="text-2xl font-extrabold text-white">
-              {overview?.metrics?.totalInterviews ?? '—'}
-            </div>
-            <span className="text-[11px] text-slate-500 mt-1 block">Completed & scheduled</span>
-          </div>
-
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-5 shadow-sm">
-            <div className="flex items-center justify-between text-slate-400 text-xs mb-2">
-              <span>Audit Log Events</span>
-              <FileText className="w-4 h-4 text-purple-400" />
-            </div>
-            <div className="text-2xl font-extrabold text-white">
-              {overview?.metrics?.totalAuditLogs ?? '—'}
-            </div>
-            <span className="text-[11px] text-slate-500 mt-1 block">Security audit trace</span>
-          </div>
-
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-5 shadow-sm">
-            <div className="flex items-center justify-between text-slate-400 text-xs mb-2">
-              <span>System Health</span>
-              <Server className="w-4 h-4 text-teal-400" />
-            </div>
-            <div className="text-base font-extrabold text-emerald-400 flex items-center gap-1.5 mt-1">
-              <CheckCircle2 className="w-5 h-5" /> Operational
-            </div>
-            <span className="text-[11px] text-slate-500 mt-1 block">
-              Heap: {overview?.systemHealth?.memoryUsageMb || 38}MB
-            </span>
-          </div>
-        </div>
-
-        {/* Tab switchers */}
-        <div className="flex items-center gap-2 mb-6 border-b border-slate-800 pb-3">
-          <button
-            onClick={() => setActiveTab('users')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-              activeTab === 'users' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-400 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <Users className="w-4 h-4" /> User Management ({usersList.length})
-          </button>
-          <button
-            onClick={() => setActiveTab('audits')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-              activeTab === 'audits' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-400 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <ShieldCheck className="w-4 h-4" /> Security Audit Log ({auditLogs.length})
-          </button>
-        </div>
-
-        {/* Users Tab */}
-        {activeTab === 'users' && (
-          <div className="bg-[#111827] border border-slate-800 rounded-3xl p-6 shadow-2xl">
-            {/* Search and Filters */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-4 mb-6">
-              <div className="relative w-full sm:w-72">
-                <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search user name or email..."
-                  className="w-full bg-[#1E293B] border border-slate-700 rounded-xl pl-9 pr-3.5 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
-                />
-              </div>
-
-              <div className="flex items-center gap-2 w-full sm:w-auto">
-                <span className="text-xs text-slate-400">Filter Role:</span>
-                <select
-                  value={roleFilter}
-                  onChange={(e) => setRoleFilter(e.target.value)}
-                  className="bg-[#1E293B] border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500"
-                >
-                  <option value="">All Roles</option>
-                  <option value="candidate">Candidates</option>
-                  <option value="interviewer">Interviewers</option>
-                  <option value="recruiter">Recruiters</option>
-                  <option value="admin">Administrators</option>
-                </select>
-              </div>
-            </div>
-
-            {/* Users Table */}
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-900/60 text-slate-400 border-b border-slate-800 uppercase text-[10px] tracking-wider font-bold">
-                  <tr>
-                    <th className="py-3 px-4">User</th>
-                    <th className="py-3 px-4">Role</th>
-                    <th className="py-3 px-4">Title / Headline</th>
-                    <th className="py-3 px-4">Verified</th>
-                    <th className="py-3 px-4 text-right">Assign Role</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {filteredUsers.map((u) => (
-                    <tr key={u._id} className="hover:bg-slate-800/30 transition-colors">
-                      <td className="py-3 px-4 flex items-center gap-3">
-                        <img
-                          src={u.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'}
-                          alt={u.name}
-                          className="w-8 h-8 rounded-full border border-slate-700 object-cover"
-                        />
-                        <div>
-                          <div className="font-bold text-white">{u.name}</div>
-                          <div className="text-[11px] text-slate-400">{u.email}</div>
-                        </div>
-                      </td>
-                      <td className="py-3 px-4">
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
-                          u.role === 'admin' ? 'bg-purple-500/20 text-purple-300 border-purple-500/30' :
-                          u.role === 'interviewer' ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30' :
-                          u.role === 'recruiter' ? 'bg-blue-500/20 text-blue-300 border-blue-500/30' :
-                          'bg-amber-500/20 text-amber-300 border-amber-500/30'
-                        }`}>
-                          {u.role}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-slate-400 max-w-[200px] truncate">
-                        {u.title || '—'}
-                      </td>
-                      <td className="py-3 px-4">
-                        {u.emailVerified ? (
-                          <span className="text-emerald-400 flex items-center gap-1">
-                            <CheckCircle2 className="w-3.5 h-3.5" /> Verified
-                          </span>
-                        ) : (
-                          <span className="text-slate-500">Unverified</span>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        <select
-                          value={u.role}
-                          onChange={(e) => handleRoleChange(u._id, e.target.value)}
-                          className="bg-[#1E293B] border border-slate-700 rounded-lg px-2.5 py-1 text-[11px] text-white focus:outline-none focus:border-blue-500"
-                        >
-                          <option value="candidate">Candidate</option>
-                          <option value="interviewer">Interviewer</option>
-                          <option value="recruiter">Recruiter</option>
-                          <option value="admin">Administrator</option>
-                        </select>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* Audits Tab */}
-        {activeTab === 'audits' && (
-          <div className="bg-[#111827] border border-slate-800 rounded-3xl p-6 shadow-2xl overflow-x-auto">
-            <h3 className="text-base font-bold text-white mb-4">Security Audit Trail</h3>
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-900/60 text-slate-400 border-b border-slate-800 uppercase text-[10px] tracking-wider font-bold">
-                <tr>
-                  <th className="py-3 px-4">Timestamp</th>
-                  <th className="py-3 px-4">Action</th>
-                  <th className="py-3 px-4">Actor</th>
-                  <th className="py-3 px-4">Resource</th>
-                  <th className="py-3 px-4">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60 font-mono text-[11px]">
-                {auditLogs.map((log) => (
-                  <tr key={log._id} className="hover:bg-slate-800/30">
-                    <td className="py-3 px-4 text-slate-400 whitespace-nowrap">
-                      {new Date(log.createdAt).toLocaleString()}
-                    </td>
-                    <td className="py-3 px-4 font-bold text-blue-400">
-                      {log.action}
-                    </td>
-                    <td className="py-3 px-4 text-slate-300">
-                      {log.actorId?.name || log.actorId?.email || 'Anonymous / Candidate'}
-                    </td>
-                    <td className="py-3 px-4 text-slate-400">
-                      {log.resourceType} {log.resourceId ? `(${log.resourceId.slice(-6)})` : ''}
-                    </td>
-                    <td className="py-3 px-4">
-                      <span className="px-2 py-0.5 rounded text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                        {log.status || 'success'}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-
+      {/* Metrics */}
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        {loading
+          ? Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-24" />)
+          : [
+              { label: 'Total Users', value: overview?.metrics?.totalUsers ?? 0 },
+              { label: 'Total Interviews', value: overview?.metrics?.totalInterviews ?? 0 },
+              { label: 'Unread Notifications', value: overview?.metrics?.pendingNotifications ?? 0 },
+              { label: 'Audit Events', value: overview?.metrics?.totalAuditLogs ?? 0 }
+            ].map((m) => (
+              <Card key={m.label} padding="p-4">
+                <p className="text-xs text-zinc-500">{m.label}</p>
+                <p className="mt-2 text-2xl font-semibold text-zinc-50 tabular-nums">{m.value}</p>
+              </Card>
+            ))}
       </div>
+
+      {/* Users Table */}
+      <Card padding="p-0" className="overflow-hidden">
+        <div className="flex flex-col gap-3 border-b border-zinc-800/80 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+          <h2 className="text-sm font-semibold text-zinc-100">Users ({filteredUsers.length})</h2>
+          <div className="relative w-full sm:w-64">
+            <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-zinc-500" />
+            <input
+              type="text"
+              placeholder="Filter users…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="h-8 w-full rounded-lg border border-zinc-800 bg-zinc-950 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-zinc-800/80 bg-zinc-950/60 text-zinc-500">
+              <tr>
+                <th className="px-5 py-3 font-medium">Name</th>
+                <th className="px-4 py-3 font-medium">Email</th>
+                <th className="px-4 py-3 font-medium">Role</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-800/70">
+              {filteredUsers.map((u) => (
+                <tr key={u._id} className="hover:bg-zinc-900/30">
+                  <td className="px-5 py-3 font-medium text-zinc-200">{u.name}</td>
+                  <td className="px-4 py-3 font-mono text-zinc-400">{u.email}</td>
+                  <td className="px-4 py-3">
+                    <select
+                      value={u.role}
+                      onChange={(e) => handleRoleChange(u._id, e.target.value)}
+                      className="h-7 rounded-md border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-200 focus:border-zinc-500 focus:outline-none"
+                    >
+                      <option value="candidate">candidate</option>
+                      <option value="interviewer">interviewer</option>
+                      <option value="recruiter">recruiter</option>
+                      <option value="admin">admin</option>
+                    </select>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      {/* Recent Audit Logs */}
+      <Card padding="p-0" className="overflow-hidden">
+        <div className="border-b border-zinc-800/80 px-5 py-4">
+          <h2 className="text-sm font-semibold text-zinc-100">Recent Audit Logs</h2>
+        </div>
+        <div className="divide-y divide-zinc-800/70 text-xs">
+          {(overview?.recentAudits || []).length === 0 ? (
+            <p className="p-5 text-zinc-500">No audit events recorded yet.</p>
+          ) : (
+            overview.recentAudits.map((log) => (
+              <div key={log._id} className="flex items-center justify-between gap-4 px-5 py-3">
+                <div className="min-w-0">
+                  <span className="font-mono text-zinc-200">{log.action}</span>
+                  <span className="ml-2 text-zinc-500">
+                    by {log.actorId?.email || 'system'}
+                  </span>
+                </div>
+                <span className="shrink-0 font-mono text-[11px] text-zinc-500">
+                  {new Date(log.createdAt).toLocaleString()}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      </Card>
     </div>
   );
 }

@@ -12,7 +12,10 @@ const codingChallengeSchema = new mongoose.Schema({
   description: { type: String, required: true },
   difficulty: { type: String, enum: ['Easy', 'Medium', 'Hard'], default: 'Medium' },
   category: { type: String, default: 'Algorithms' },
-  supportedLanguages: [{ type: String, default: ['javascript', 'python', 'typescript', 'java', 'cpp'] }],
+  supportedLanguages: {
+    type: [String],
+    default: () => ['javascript', 'python', 'typescript', 'java', 'cpp']
+  },
   starterCode: {
     javascript: { type: String, default: '' },
     python: { type: String, default: '' },

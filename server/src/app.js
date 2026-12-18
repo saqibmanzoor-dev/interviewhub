@@ -1,10 +1,10 @@
+import './config/env.js';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { errorHandler } from './middleware/errorHandler.js';
 import { ensureDBConnected } from './config/db.js';
-
 import passport, { configurePassport } from './config/passport.js';
 
 import authRoutes from './routes/authRoutes.js';
@@ -23,6 +23,7 @@ import adminRoutes from './routes/adminRoutes.js';
 configurePassport();
 
 const app = express();
+app.set('trust proxy', 1);
 
 // Security Middleware
 app.use(helmet({
@@ -30,18 +31,46 @@ app.use(helmet({
   crossOriginEmbedderPolicy: false
 }));
 
-// CORS Configuration - dynamically accept any localhost, Vercel deployment/preview domains, or custom domains
+// Explicit CORS allowlist (never reflect arbitrary origins with credentials)
+function getAllowedOrigins() {
+  const configured = (process.env.CORS_ORIGINS || process.env.CLIENT_URL || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  if (process.env.NODE_ENV !== 'production') {
+    configured.push(
+      'http://localhost:5173',
+      'http://localhost:5174',
+      'http://127.0.0.1:5173',
+      'http://localhost:3000'
+    );
+  }
+  return new Set(configured);
+}
+
 app.use(cors({
-  origin: true,
+  origin(origin, callback) {
+    // Allow same-origin / server-to-server / curl requests without Origin header
+    if (!origin) return callback(null, true);
+    const normalized = origin.replace(/\/+$/, '');
+    const allowed = getAllowedOrigins();
+    if (allowed.has(normalized)) {
+      return callback(null, true);
+    }
+    if (process.env.VERCEL_URL && normalized === `https://${process.env.VERCEL_URL}`) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origin not allowed by CORS'));
+  },
   credentials: true
 }));
 
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 app.use(passport.initialize());
 
-// URL Normalizer for Vercel Serverless Function rewrites:
-// In Vercel, requests to /api/v1/xyz may arrive as /v1/xyz or /xyz
+// URL Normalizer for Vercel Serverless Function rewrites
 app.use((req, res, next) => {
   if (req.url.startsWith('/v1/')) {
     req.url = '/api' + req.url;
@@ -49,18 +78,28 @@ app.use((req, res, next) => {
   next();
 });
 
-// Auth rate limiter to prevent brute force
+const isTestEnv = process.env.NODE_ENV === 'test';
+
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 200,
-  message: { success: false, message: 'Too many requests from this IP. Please try again after 15 minutes.' }
+  max: isTestEnv ? 1000 : 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many authentication requests. Please try again later.' }
+});
+
+const codeExecLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: isTestEnv ? 1000 : 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many code executions. Please wait a moment.' }
 });
 
 // Ensure MongoDB connection is active before processing database operations
 app.use('/api/v1', ensureDBConnected);
 app.use('/v1', ensureDBConnected);
 
-// Helper to mount all routes on both /api/v1 and /v1
 function mountApiRoutes(prefix) {
   app.use(`${prefix}/auth`, authLimiter, authRoutes);
   app.use(`${prefix}/users`, userRoutes);
@@ -70,7 +109,7 @@ function mountApiRoutes(prefix) {
   app.use(`${prefix}/bookings`, bookingRoutes);
   app.use(`${prefix}/admin`, adminRoutes);
   app.use(`${prefix}/challenges`, challengeRoutes);
-  app.use(`${prefix}/code-executions`, codeExecutionRoutes);
+  app.use(`${prefix}/code-executions`, codeExecLimiter, codeExecutionRoutes);
   app.use(`${prefix}/evaluations`, evaluationRoutes);
   app.use(`${prefix}/analytics`, analyticsRoutes);
   app.use(`${prefix}/notifications`, notificationRoutes);
@@ -80,13 +119,13 @@ mountApiRoutes('/api/v1');
 mountApiRoutes('/v1');
 
 // Health check endpoint
-app.get(['/health', '/api/health', '/api/v1/health'], (req, res) => {
-  res.json({ 
-    status: 'ok', 
-    service: 'InterviewHub API', 
-    environment: process.env.NODE_ENV || 'production',
+app.get(['/health', '/api/health', '/api/v1/health'], (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'InterviewHub API',
+    environment: process.env.NODE_ENV || 'development',
     isServerless: Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME),
-    timestamp: new Date().toISOString() 
+    timestamp: new Date().toISOString()
   });
 });
 

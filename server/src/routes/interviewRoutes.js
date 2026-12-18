@@ -12,7 +12,7 @@ import { protect, protectOptional, authorizeRoles } from '../middleware/authMidd
 
 const router = express.Router();
 
-router.post('/', protect, createInterview);
+router.post('/', protect, authorizeRoles('interviewer', 'recruiter', 'admin'), createInterview);
 router.get('/', protect, getInterviews);
 router.get('/:id', protectOptional, getInterviewById);
 router.patch('/:id', protect, updateInterview);

@@ -1,0 +1,127 @@
+import { describe, it, expect } from 'vitest';
+import jwt from 'jsonwebtoken';
+import { protect, protectOptional } from '../src/middleware/authMiddleware.js';
+import {
+  generateAccessToken,
+  generateRefreshToken,
+  verifyAccessToken,
+  verifyRefreshToken
+} from '../src/utils/token.js';
+import { zonedWallTimeToUtc } from '../src/services/availabilityService.js';
+import { escapeHtml, escapeRegex } from '../src/utils/security.js';
+import { executeCode } from '../src/controllers/codeExecutionController.js';
+
+function createMockRes() {
+  const res = {
+    statusCode: 200,
+    body: null,
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(payload) {
+      this.body = payload;
+      return this;
+    }
+  };
+  return res;
+}
+
+describe('Phase 1 & 2 Security & Logic Verification', () => {
+  it('protect() rejects missing, magic-prefix, unsigned, and arbitrary tokens with 401', async () => {
+    const forgedJwt = jwt.sign({ id: '64b1f8e0d4c1a2b3c4d5e6f7', role: 'admin' }, 'wrong-secret');
+    const badHeaders = [
+      undefined,
+      'Bearer ',
+      'Bearer demo_token_admin_12345',
+      'Bearer jwt_token_12345',
+      'Bearer g_token_12345',
+      'Bearer any-random-string',
+      `Bearer ${forgedJwt}`
+    ];
+
+    for (const authHeader of badHeaders) {
+      const req = { headers: authHeader ? { authorization: authHeader } : {} };
+      const res = createMockRes();
+      let nextCalled = false;
+      await protect(req, res, () => { nextCalled = true; });
+      expect(nextCalled).toBe(false);
+      expect(res.statusCode).toBe(401);
+      expect(req.user).toBeUndefined();
+    }
+  });
+
+  it('protectOptional() sets req.user = null and calls next() on missing or invalid tokens', async () => {
+    const req = { headers: { authorization: 'Bearer invalid-token' } };
+    const res = createMockRes();
+    let nextCalled = false;
+    await protectOptional(req, res, () => { nextCalled = true; });
+    expect(nextCalled).toBe(true);
+    expect(req.user).toBeNull();
+  });
+
+  it('token utilities sign and verify both access and refresh tokens consistently', () => {
+    const mockUser = {
+      _id: '64b1f8e0d4c1a2b3c4d5e6f7',
+      email: 'dev@interviewhub.io',
+      role: 'interviewer',
+      name: 'Dev User',
+      organizationId: 'org-1'
+    };
+    const access = generateAccessToken(mockUser);
+    const refresh = generateRefreshToken(mockUser);
+
+    expect(verifyAccessToken(access).email).toBe('dev@interviewhub.io');
+    expect(verifyRefreshToken(refresh).id).toBe('64b1f8e0d4c1a2b3c4d5e6f7');
+  });
+
+  it('zonedWallTimeToUtc accurately converts Asia/Kolkata (+05:30) and America/New_York DST', () => {
+    // 09:00 Asia/Kolkata = 03:30 UTC
+    const istDate = zonedWallTimeToUtc(2026, 6, 15, 9, 0, 'Asia/Kolkata');
+    expect(istDate.toISOString()).toBe('2026-06-15T03:30:00.000Z');
+
+    // 09:00 America/New_York in summer (EDT, UTC-4) = 13:00 UTC
+    const edtDate = zonedWallTimeToUtc(2026, 7, 15, 9, 0, 'America/New_York');
+    expect(edtDate.toISOString()).toBe('2026-07-15T13:00:00.000Z');
+
+    // 09:00 America/New_York in winter (EST, UTC-5) = 14:00 UTC
+    const estDate = zonedWallTimeToUtc(2026, 1, 15, 9, 0, 'America/New_York');
+    expect(estDate.toISOString()).toBe('2026-01-15T14:00:00.000Z');
+  });
+
+  it('security helpers escape HTML and regex metacharacters', () => {
+    expect(escapeHtml('<script>alert("x")</script>')).toBe('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
+    expect(escapeRegex('a+b*(c)?')).toBe('a\\+b\\*\\(c\\)\\?');
+  });
+
+  it('executeCode runs JS in isolated worker, blocks process access, and blocks unsandboxed Python RCE', async () => {
+    // 1. Valid JS execution
+    const res1 = createMockRes();
+    await executeCode(
+      { body: { language: 'javascript', code: 'function isValid(s) { return s === "()"; }\nconsole.log(isValid("()"));' }, user: { role: 'candidate' } },
+      res1,
+      () => {}
+    );
+    expect(res1.body.data.status).toBe('Success');
+    expect(res1.body.data.stdout).toContain('true');
+
+    // 2. Blocked process access
+    const res2 = createMockRes();
+    await executeCode(
+      { body: { language: 'javascript', code: 'process.exit(1);' }, user: { role: 'candidate' } },
+      res2,
+      () => {}
+    );
+    expect(res2.body.data.stderr).toContain('Security Policy Violation');
+
+    // 3. Python does NOT execute on host
+    const res3 = createMockRes();
+    await executeCode(
+      { body: { language: 'python', code: 'import os; print(os.environ)' }, user: { role: 'candidate' } },
+      res3,
+      () => {}
+    );
+    expect(res3.body.data.status).toBe('Execution Error');
+    expect(res3.body.data.stderr).toContain('external sandbox runner');
+  });
+});

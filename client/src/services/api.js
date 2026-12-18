@@ -1,54 +1,76 @@
 import axios from 'axios';
 
+const BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || '/api/v1';
+
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || '/api/v1',
-  timeout: 12000,
+  baseURL: BASE_URL,
+  timeout: 15000,
   headers: {
     'Content-Type': 'application/json'
   }
 });
 
-// Attach JWT access token to every outgoing request
-api.interceptors.request.use((config) => {
-  let token = localStorage.getItem('interviewhub_token');
-  if (!token || token === 'null' || token === 'undefined') {
-    // If user info exists in localStorage, generate role-aligned demo token
-    try {
-      const storedUserStr = localStorage.getItem('interviewhub_user');
-      const u = storedUserStr ? JSON.parse(storedUserStr) : null;
-      if (u) {
-        token = `demo_token_${u?.role || 'candidate'}_${Date.now()}`;
-        localStorage.setItem('interviewhub_token', token);
-      }
-    } catch (e) {}
-  }
+api.interceptors.request.use(
+  (config) => {
+    const token = localStorage.getItem('interviewhub_token');
+    if (token && token !== 'null' && token !== 'undefined') {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+    return config;
+  },
+  (error) => Promise.reject(error)
+);
 
-  if (token && token !== 'null' && token !== 'undefined') {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
-  return config;
-}, (error) => Promise.reject(error));
+let refreshPromise = null;
 
 api.interceptors.response.use(
   (response) => {
-    // If a serverless rewrite or SPA fallback returned HTML instead of JSON for an API route
     if (
       typeof response.data === 'string' &&
       (response.data.includes('<!DOCTYPE html>') || response.data.includes('<!doctype html>'))
     ) {
-      const err = new Error('API route returned HTML document instead of JSON. Ensure Vercel root directory is set to project root with api/index.js handler.');
-      err.response = { status: 404, data: { success: false, message: err.message } };
+      const err = new Error('API returned HTML instead of JSON. Verify backend server URL.');
+      err.response = { status: 502, data: { success: false, message: err.message } };
       return Promise.reject(err);
     }
     return response;
   },
-  (error) => {
-    if (error.response && error.response.status === 401) {
-      // If token expired, clear and optionally redirect
-      if (!window.location.pathname.startsWith('/login') && !window.location.pathname.startsWith('/register')) {
-        // localStorage.removeItem('interviewhub_token');
+  async (error) => {
+    const originalRequest = error.config;
+
+    if (
+      error.response?.status === 401 &&
+      originalRequest &&
+      !originalRequest._retry &&
+      !originalRequest.url?.includes('/auth/login') &&
+      !originalRequest.url?.includes('/auth/refresh')
+    ) {
+      const refreshToken = localStorage.getItem('interviewhub_refresh_token');
+      if (refreshToken) {
+        originalRequest._retry = true;
+        try {
+          if (!refreshPromise) {
+            refreshPromise = axios
+              .post(`${BASE_URL}/auth/refresh`, { refreshToken })
+              .then((res) => res.data?.data?.token)
+              .finally(() => {
+                refreshPromise = null;
+              });
+          }
+          const newToken = await refreshPromise;
+          if (newToken) {
+            localStorage.setItem('interviewhub_token', newToken);
+            originalRequest.headers.Authorization = `Bearer ${newToken}`;
+            return api(originalRequest);
+          }
+        } catch {
+          localStorage.removeItem('interviewhub_token');
+          localStorage.removeItem('interviewhub_refresh_token');
+          localStorage.removeItem('interviewhub_user');
+        }
       }
     }
+
     return Promise.reject(error);
   }
 );
