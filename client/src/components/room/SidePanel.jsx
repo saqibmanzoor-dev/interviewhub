@@ -138,7 +138,7 @@ export default function SidePanel({
             ) : (
               participants.map((p) => (
                 <div
-                  key={p.socketId || p.userId}
+                  key={p.socketId || p.sessionId || p.userId}
                   className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2"
                 >
                   <div>

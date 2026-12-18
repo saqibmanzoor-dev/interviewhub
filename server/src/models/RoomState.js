@@ -16,16 +16,17 @@ const roomStateSchema = new mongoose.Schema({
   }],
   messages: [{
     id: { type: String, required: true },
-    sender: { type: String, required: true },
-    role: { type: String, default: 'candidate' },
-    text: { type: String, required: true },
-    timestamp: { type: String, default: '' },
+    senderName: { type: String, default: 'Participant' },
+    senderRole: { type: String, default: 'candidate' },
+    message: { type: String, required: true },
     createdAt: { type: Date, default: Date.now }
   }],
   signals: [{
-    fromSessionId: { type: String },
-    toSessionId: { type: String },
-    data: { type: Object },
+    signalId: { type: String, required: true },
+    fromSessionId: { type: String, required: true },
+    toSessionId: { type: String, required: true },
+    type: { type: String, required: true },
+    payload: { type: mongoose.Schema.Types.Mixed },
     createdAt: { type: Date, default: Date.now }
   }]
 }, {

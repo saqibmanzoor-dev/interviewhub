@@ -25,6 +25,7 @@ async function getTransporter() {
         host,
         port,
         secure: port === 465,
+        requireTLS: port === 587,
         auth: { user, pass },
         pool: false,
         connectionTimeout: 10000,
@@ -34,6 +35,7 @@ async function getTransporter() {
     }
 
     // Safe local fallback when SMTP is not configured
+    console.warn('[EmailService] SMTP_HOST/SMTP_USER/SMTP_PASS not configured; using local streamTransport (emails will NOT be delivered).');
     return nodemailer.createTransport({
       streamTransport: true,
       newline: 'unix',
@@ -87,6 +89,13 @@ export function isDeliverableEmail(email) {
   const domain = parts[1];
   const mockDomains = ['example.com', 'example.org', 'example.net', 'test.com', 'invalid', 'localhost', 'interviewhub.io'];
   return !mockDomains.includes(domain);
+}
+
+function skipNonDeliverable(email, context) {
+  if (process.env.NODE_ENV !== 'test') {
+    console.warn(`[EmailService] Skipping mock/non-deliverable email (${context}): ${email}`);
+  }
+  return { success: true, simulated: true };
 }
 
 export function generateICS({
@@ -245,14 +254,15 @@ export async function sendInterviewInvitationEmail({
   scheduledStart,
   durationMinutes = 60,
   meetingCode,
-  timeZone = 'UTC'
+  timeZone = 'UTC',
+  clientUrl = ''
 }) {
   if (!recipientEmail) return { success: false, reason: 'no_email' };
   if (!isDeliverableEmail(recipientEmail)) {
-    return { success: true, simulated: true };
+    return skipNonDeliverable(recipientEmail, 'invite');
   }
 
-  const origin = getSafeClientUrl();
+  const origin = (clientUrl && /^https?:\/\//i.test(clientUrl)) ? clientUrl.replace(/\/+$/, '') : getSafeClientUrl();
   const meetingUrl = `${origin}/room/${encodeURIComponent(meetingCode)}`;
   const { formattedDate, formattedTime } = formatDateInTimeZone(scheduledStart, timeZone);
 
@@ -276,6 +286,47 @@ export async function sendInterviewInvitationEmail({
   }, `invite:${recipientEmail}`);
 }
 
+export async function sendMeetingStartedEmail({
+  recipientEmail,
+  recipientName = 'Recruiter',
+  startedByName = 'A participant',
+  candidateName = 'Candidate',
+  interviewTitle,
+  meetingCode,
+  startedAt = new Date(),
+  timeZone = 'UTC',
+  clientUrl = ''
+}) {
+  if (!recipientEmail) return { success: false, reason: 'no_email' };
+  if (!isDeliverableEmail(recipientEmail)) {
+    return skipNonDeliverable(recipientEmail, 'meeting_started');
+  }
+
+  const origin = (clientUrl && /^https?:\/\//i.test(clientUrl)) ? clientUrl.replace(/\/+$/, '') : getSafeClientUrl();
+  const meetingUrl = `${origin}/room/${encodeURIComponent(meetingCode)}`;
+  const { formattedDate, formattedTime } = formatDateInTimeZone(startedAt, timeZone);
+
+  const bodyHtml = `
+    <p style="margin:0 0 12px;font-size:14px;color:#e4e4e7;">Hi <strong>${escapeHtml(recipientName)}</strong>,</p>
+    <p style="margin:0 0 16px;font-size:14px;color:#a1a1aa;">The interview session <strong>${escapeHtml(interviewTitle)}</strong> has just started.</p>
+    <div style="background:#09090b;border:1px solid #27272a;border-radius:8px;padding:16px;margin-bottom:20px;font-size:13px;color:#d4d4d8;">
+      <div><strong>Started By:</strong> ${escapeHtml(startedByName)}</div>
+      <div style="margin-top:6px;"><strong>Candidate:</strong> ${escapeHtml(candidateName)}</div>
+      <div style="margin-top:6px;"><strong>Started At:</strong> ${escapeHtml(formattedDate)} at ${escapeHtml(formattedTime)}</div>
+      <div style="margin-top:6px;"><strong>Meeting Code:</strong> <code>${escapeHtml(meetingCode)}</code></div>
+    </div>
+    <p style="margin:0;"><a href="${escapeHtml(meetingUrl)}" style="background:#fafafa;color:#09090b;padding:10px 20px;border-radius:8px;text-decoration:none;display:inline-block;font-weight:600;font-size:14px;">Join Live Room</a></p>
+  `;
+
+  return dispatchMail({
+    from: getFromAddress(),
+    to: recipientEmail,
+    subject: `Meeting Started: ${interviewTitle}`,
+    html: wrapEmailLayout('Interview Session Started', bodyHtml),
+    text: `Meeting Started: ${interviewTitle}\nStarted By: ${startedByName}\nCandidate: ${candidateName}\nStarted At: ${formattedDate} at ${formattedTime}\nJoin Room: ${meetingUrl}`
+  }, `started:${recipientEmail}`);
+}
+
 export async function sendBookingConfirmationEmail({
   recipientEmail,
   recipientName = 'Candidate',
@@ -287,14 +338,15 @@ export async function sendBookingConfirmationEmail({
   durationMinutes = 45,
   meetingCode,
   manageToken = '',
-  timeZone = 'UTC'
+  timeZone = 'UTC',
+  clientUrl = ''
 }) {
   if (!recipientEmail) return { success: false, reason: 'no_email' };
   if (!isDeliverableEmail(recipientEmail)) {
-    return { success: true, simulated: true };
+    return skipNonDeliverable(recipientEmail, 'booking');
   }
 
-  const origin = getSafeClientUrl();
+  const origin = (clientUrl && /^https?:\/\//i.test(clientUrl)) ? clientUrl.replace(/\/+$/, '') : getSafeClientUrl();
   const meetingUrl = `${origin}/room/${encodeURIComponent(meetingCode)}`;
   const tokenQuery = manageToken ? `?token=${encodeURIComponent(manageToken)}` : '';
   const rescheduleUrl = `${origin}/booking/${encodeURIComponent(meetingCode)}/reschedule${tokenQuery}`;
@@ -349,14 +401,15 @@ export async function sendRescheduleEmail({
   eventTitle,
   newStart,
   meetingCode,
-  timeZone = 'UTC'
+  timeZone = 'UTC',
+  clientUrl = ''
 }) {
   if (!recipientEmail) return { success: false, reason: 'no_email' };
   if (!isDeliverableEmail(recipientEmail)) {
-    return { success: true, simulated: true };
+    return skipNonDeliverable(recipientEmail, 'reschedule');
   }
 
-  const origin = getSafeClientUrl();
+  const origin = (clientUrl && /^https?:\/\//i.test(clientUrl)) ? clientUrl.replace(/\/+$/, '') : getSafeClientUrl();
   const meetingUrl = `${origin}/room/${encodeURIComponent(meetingCode)}`;
   const { formattedDate, formattedTime } = formatDateInTimeZone(newStart, timeZone);
 
@@ -389,7 +442,7 @@ export async function sendCancellationEmail({
 }) {
   if (!recipientEmail) return { success: false, reason: 'no_email' };
   if (!isDeliverableEmail(recipientEmail)) {
-    return { success: true, simulated: true };
+    return skipNonDeliverable(recipientEmail, 'cancel');
   }
 
   const { formattedDate, formattedTime } = formatDateInTimeZone(scheduledStart, timeZone);

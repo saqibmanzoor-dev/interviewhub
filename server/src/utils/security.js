@@ -17,11 +17,29 @@ export function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-export function getSafeClientUrl() {
+export function getSafeClientUrl(req = null) {
+  const originHeader = typeof req?.headers?.origin === 'string' ? req.headers.origin.trim() : '';
+  if (originHeader && /^https?:\/\/[^/\s]+$/i.test(originHeader)) {
+    return originHeader.replace(/\/+$/, '');
+  }
+
+  const forwardedHost = (req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').split(',')[0].trim();
+  if (forwardedHost && !/^localhost(?::\d+)?$/i.test(forwardedHost) && !/^127\.0\.0\.1(?::\d+)?$/.test(forwardedHost)) {
+    const proto = (req?.headers?.['x-forwarded-proto'] || 'https').split(',')[0].trim();
+    const safeProto = proto === 'http' ? 'http' : 'https';
+    return `${safeProto}://${forwardedHost}`.replace(/\/+$/, '');
+  }
+
   const configured = process.env.CLIENT_URL?.trim();
   if (configured && /^https?:\/\//i.test(configured)) {
     return configured.replace(/\/+$/, '');
   }
+
+  const vercelProd = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() || process.env.VERCEL_URL?.trim();
+  if (vercelProd) {
+    return `https://${vercelProd.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
+  }
+
   return 'http://localhost:5173';
 }
 

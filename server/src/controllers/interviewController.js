@@ -6,9 +6,24 @@ import CodingChallenge from '../models/CodingChallenge.js';
 import Notification from '../models/Notification.js';
 import AnalyticsEvent from '../models/AnalyticsEvent.js';
 import RoomState from '../models/RoomState.js';
+import ChatMessage from '../models/ChatMessage.js';
 import User from '../models/User.js';
-import { sendInterviewInvitationEmail } from '../services/emailService.js';
+import { sendInterviewInvitationEmail, sendMeetingStartedEmail } from '../services/emailService.js';
+import { getSafeClientUrl } from '../utils/security.js';
 import { sanitizeChallengeForUser } from './challengeController.js';
+
+function summarizeEmailResults(settled) {
+  const summary = { sent: 0, simulated: 0, failed: 0 };
+  for (const item of settled) {
+    if (item.status === 'fulfilled' && item.value?.success) {
+      if (item.value.simulated) summary.simulated += 1;
+      else summary.sent += 1;
+    } else {
+      summary.failed += 1;
+    }
+  }
+  return summary;
+}
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -176,39 +191,86 @@ export async function createInterview(req, res, next) {
 
     const durationMinutes = Math.max(5, Math.round((end.getTime() - start.getTime()) / 60_000));
     const hostTz = req.user.timezone || 'UTC';
+    const clientUrl = getSafeClientUrl(req);
+    const emailTasks = [];
+    const emailedSet = new Set();
+
+    const queueInvite = ({ email, name, titleText, timeZone }) => {
+      const clean = typeof email === 'string' ? email.trim().toLowerCase() : '';
+      if (!clean || emailedSet.has(clean)) return;
+      emailedSet.add(clean);
+      emailTasks.push(
+        sendInterviewInvitationEmail({
+          recipientEmail: clean,
+          recipientName: name || 'Participant',
+          hostName: req.user.name || 'Interviewer',
+          hostEmail: req.user.email || '',
+          interviewTitle: titleText,
+          scheduledStart: start,
+          durationMinutes,
+          meetingCode: interview.meetingCode,
+          timeZone: timeZone || hostTz,
+          clientUrl
+        })
+      );
+    };
 
     if (resolvedCandidate.email) {
-      sendInterviewInvitationEmail({
-        recipientEmail: resolvedCandidate.email,
-        recipientName: resolvedCandidate.name || 'Candidate',
-        hostName: req.user.name || 'Interviewer',
-        hostEmail: req.user.email || '',
-        interviewTitle: interview.title,
-        scheduledStart: start,
-        durationMinutes,
-        meetingCode: interview.meetingCode,
+      queueInvite({
+        email: resolvedCandidate.email,
+        name: resolvedCandidate.name || 'Candidate',
+        titleText: interview.title,
         timeZone: hostTz
-      }).catch(() => {});
+      });
     }
 
     if (req.user.email && req.user.notificationPreferences?.emailInvitations !== false) {
-      sendInterviewInvitationEmail({
-        recipientEmail: req.user.email,
-        recipientName: req.user.name || 'Interviewer',
-        hostName: req.user.name || 'Interviewer',
-        hostEmail: req.user.email,
-        interviewTitle: `${interview.title} (with ${resolvedCandidate.name})`,
-        scheduledStart: start,
-        durationMinutes,
-        meetingCode: interview.meetingCode,
+      queueInvite({
+        email: req.user.email,
+        name: req.user.name || 'Interviewer',
+        titleText: `${interview.title} (with ${resolvedCandidate.name})`,
         timeZone: hostTz
-      }).catch(() => {});
+      });
     }
+
+    for (const interviewer of populated.interviewerIds || []) {
+      if (interviewer?.email && interviewer.notificationPreferences?.emailInvitations !== false) {
+        queueInvite({
+          email: interviewer.email,
+          name: interviewer.name || 'Interviewer',
+          titleText: `${interview.title} (with ${resolvedCandidate.name})`,
+          timeZone: interviewer.timezone || hostTz
+        });
+      }
+    }
+
+    const orgRecruiters = await User.find({
+      role: 'recruiter',
+      organizationId: interview.organizationId || 'default-org'
+    })
+      .select('name email timezone notificationPreferences')
+      .lean()
+      .catch(() => []);
+
+    for (const recruiter of orgRecruiters) {
+      if (recruiter?.email && recruiter.notificationPreferences?.emailInvitations !== false) {
+        queueInvite({
+          email: recruiter.email,
+          name: recruiter.name || 'Recruiter',
+          titleText: `${interview.title} (with ${resolvedCandidate.name})`,
+          timeZone: recruiter.timezone || hostTz
+        });
+      }
+    }
+
+    const emailResults = await Promise.allSettled(emailTasks);
+    const emailDelivery = summarizeEmailResults(emailResults);
 
     return res.status(201).json({
       success: true,
       message: 'Interview scheduled successfully.',
-      data: formatPopulatedInterview(populated, req.user.role)
+      data: formatPopulatedInterview(populated, req.user.role),
+      emailDelivery
     });
   } catch (err) {
     return next(err);
@@ -369,10 +431,15 @@ export async function joinInterview(req, res, next) {
       });
     }
 
-    if (interview.status === 'scheduled') {
-      interview.status = 'in-progress';
-      interview.actualStart = new Date();
-      await interview.save();
+    const startedInterview = await Interview.findOneAndUpdate(
+      { _id: interview._id, status: 'scheduled' },
+      { $set: { status: 'in-progress', actualStart: new Date() } },
+      { new: true }
+    );
+
+    if (startedInterview) {
+      interview.status = startedInterview.status;
+      interview.actualStart = startedInterview.actualStart;
     }
 
     let session = null;
@@ -400,16 +467,94 @@ export async function joinInterview(req, res, next) {
     }
 
     const populated = await Interview.findById(interview._id)
-      .populate('candidateId', 'name avatar role')
-      .populate('interviewerIds', 'name avatar role title')
+      .populate('candidateId', 'name email avatar role')
+      .populate('interviewerIds', 'name email avatar role title timezone notificationPreferences')
+      .populate('createdBy', 'name email role timezone notificationPreferences')
       .populate('challengeId');
+
+    let emailDelivery = null;
+    if (startedInterview) {
+      const clientUrl = getSafeClientUrl(req);
+      const startedByName = req.user?.name || populated.attendeeName || populated.candidateId?.name || 'A participant';
+      const candidateName = populated.attendeeName || populated.candidateId?.name || 'Candidate';
+
+      const orgRecruiters = await User.find({
+        role: 'recruiter',
+        organizationId: interview.organizationId || 'default-org'
+      })
+        .select('_id name email timezone notificationPreferences')
+        .lean()
+        .catch(() => []);
+
+      const staffRecipients = [
+        ...(populated.interviewerIds || []),
+        ...(populated.createdBy ? [populated.createdBy] : []),
+        ...orgRecruiters
+      ];
+
+      const notifiedUserIds = new Set();
+      const emailedSet = new Set();
+      const startEmailTasks = [];
+
+      for (const staff of staffRecipients) {
+        if (!staff) continue;
+        const staffId = (staff._id || staff.id)?.toString();
+        if (staffId && !notifiedUserIds.has(staffId)) {
+          notifiedUserIds.add(staffId);
+          if (!req.user || req.user._id.toString() !== staffId) {
+            Notification.create({
+              recipientId: staffId,
+              type: 'interview_started',
+              title: 'Interview Session Started',
+              message: `"${interview.title}" has started (${startedByName} joined).`,
+              relatedInterviewId: interview._id
+            }).catch(() => {});
+          }
+        }
+
+        const cleanEmail = typeof staff.email === 'string' ? staff.email.trim().toLowerCase() : '';
+        if (cleanEmail && !emailedSet.has(cleanEmail) && staff.notificationPreferences?.emailInvitations !== false) {
+          emailedSet.add(cleanEmail);
+          startEmailTasks.push(
+            sendMeetingStartedEmail({
+              recipientEmail: cleanEmail,
+              recipientName: staff.name || 'Recruiter',
+              startedByName,
+              candidateName,
+              interviewTitle: interview.title,
+              meetingCode: interview.meetingCode,
+              startedAt: startedInterview.actualStart || new Date(),
+              timeZone: staff.timezone || 'UTC',
+              clientUrl
+            })
+          );
+        }
+      }
+
+      if (startEmailTasks.length > 0) {
+        const results = await Promise.allSettled(startEmailTasks);
+        emailDelivery = summarizeEmailResults(results);
+      }
+    }
+
+    const formatted = formatPopulatedInterview(populated, req.user?.role || 'candidate');
+    if (formatted.candidateId && typeof formatted.candidateId === 'object') {
+      delete formatted.candidateId.email;
+    }
+    if (Array.isArray(formatted.interviewerIds)) {
+      formatted.interviewerIds = formatted.interviewerIds.map((i) =>
+        i && typeof i === 'object' ? { _id: i._id, name: i.name, avatar: i.avatar, role: i.role, title: i.title } : i
+      );
+    }
+    delete formatted.createdBy;
 
     return res.json({
       success: true,
       message: 'Joined interview session.',
       data: {
-        interview: formatPopulatedInterview(populated, req.user?.role || 'candidate'),
-        session
+        interview: formatted,
+        session,
+        emailDelivery
       }
     });
   } catch (err) {
@@ -494,145 +639,233 @@ function pruneRoomCache() {
 
 /**
  * Fallback HTTP sync for serverless environments where WebSockets are unavailable.
- * Requires a valid existing Interview for the room code.
+ * Uses atomic MongoDB operations so concurrent polling from multiple peers never collides
+ * or drops WebRTC signaling messages.
  */
 export async function syncRoomState(req, res) {
   try {
-    const cleanCode = String(req.params.id || '').trim().toLowerCase();
+    const rawId = String(req.params.id || '').trim();
     const {
       sessionId,
       name,
       role,
       mic = true,
       video = true,
+      leave = false,
       codeUpdate,
       languageUpdate,
       newMessage,
       outgoingSignals = []
     } = req.body || {};
 
-    if (!cleanCode) {
+    if (!rawId) {
       return res.status(400).json({ success: false, message: 'Room code is required.' });
     }
 
-    const interview = await Interview.findOne({ meetingCode: cleanCode }).select('_id activeCode activeLanguage');
+    const isObjectId = /^[0-9a-fA-F]{24}$/.test(rawId);
+    const interview = isObjectId
+      ? await Interview.findById(rawId).select('_id meetingCode activeCode activeLanguage status challengeId').populate('challengeId')
+      : await Interview.findOne({ meetingCode: rawId.toLowerCase() }).select('_id meetingCode activeCode activeLanguage status challengeId').populate('challengeId');
+
     if (!interview) {
       return res.status(404).json({ success: false, message: 'Interview room not found.' });
     }
 
+    const cleanCode = (interview.meetingCode || interview._id.toString()).toLowerCase();
+    const cleanSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim().slice(0, 128) : '';
     const verifiedRole = req.user?.role || (role === 'candidate' ? 'candidate' : 'candidate');
-    const verifiedName = req.user?.name || (typeof name === 'string' && name.trim() ? name.trim() : 'Guest');
+    const verifiedName = req.user?.name || (typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : 'Guest');
     const now = new Date();
-    const cutoff = new Date(now.getTime() - 15_000);
+    const cutoff = new Date(now.getTime() - 20_000);
+    const sigCutoff = new Date(now.getTime() - 30_000);
 
-    let room = null;
-    try {
-      room = await RoomState.findOne({ meetingCode: cleanCode });
-      if (!room) {
-        room = new RoomState({
+    // Ensure RoomState document exists atomically
+    await RoomState.updateOne(
+      { meetingCode: cleanCode },
+      {
+        $setOnInsert: {
           meetingCode: cleanCode,
           activeCode: interview.activeCode || '',
           activeLanguage: interview.activeLanguage || 'javascript',
           participants: [],
           messages: [],
           signals: []
-        });
-      }
-    } catch {
-      room = memRoomCache.get(cleanCode) || {
-        meetingCode: cleanCode,
-        activeCode: interview.activeCode || '',
-        activeLanguage: interview.activeLanguage || 'javascript',
-        participants: [],
-        messages: [],
-        signals: []
-      };
-    }
-
-    room.participants = (room.participants || []).filter(
-      (p) => p && p.lastSeen && new Date(p.lastSeen) > cutoff
+        }
+      },
+      { upsert: true }
     );
 
-    if (typeof sessionId === 'string' && sessionId.trim()) {
-      const idx = room.participants.findIndex((p) => p.sessionId === sessionId);
-      const pObj = {
-        sessionId,
-        name: verifiedName,
-        role: verifiedRole,
-        mic: Boolean(mic),
-        video: Boolean(video),
-        lastSeen: now
-      };
-      if (idx >= 0) room.participants[idx] = pObj;
-      else room.participants.push(pObj);
+    // Update or remove participant atomically without overwriting other peers
+    if (cleanSessionId) {
+      if (leave) {
+        await RoomState.updateOne(
+          { meetingCode: cleanCode },
+          { $pull: { participants: { sessionId: cleanSessionId } } }
+        );
+      } else {
+        const pObj = {
+          sessionId: cleanSessionId,
+          name: verifiedName,
+          role: verifiedRole,
+          mic: Boolean(mic),
+          video: Boolean(video),
+          lastSeen: now
+        };
+        const updated = await RoomState.updateOne(
+          { meetingCode: cleanCode, 'participants.sessionId': cleanSessionId },
+          { $set: { 'participants.$': pObj } }
+        );
+        if (updated.matchedCount === 0) {
+          await RoomState.updateOne(
+            { meetingCode: cleanCode },
+            { $push: { participants: pObj } }
+          );
+        }
+      }
     }
 
-    if (typeof codeUpdate === 'string') {
-      room.activeCode = codeUpdate;
-    }
+    // Prune stale participants atomically
+    await RoomState.updateOne(
+      { meetingCode: cleanCode },
+      { $pull: { participants: { lastSeen: { $lte: cutoff } } } }
+    );
+
+    // Atomic code/language update
+    const codeSet = {};
+    if (typeof codeUpdate === 'string') codeSet.activeCode = codeUpdate;
     if (typeof languageUpdate === 'string' && languageUpdate.trim()) {
-      room.activeLanguage = languageUpdate.trim();
+      codeSet.activeLanguage = languageUpdate.trim();
+    }
+    if (Object.keys(codeSet).length > 0) {
+      await RoomState.updateOne({ meetingCode: cleanCode }, { $set: codeSet });
+      Interview.updateOne({ _id: interview._id }, { $set: codeSet }).catch(() => {});
     }
 
+    // Atomic chat message append with dedup
     if (newMessage && typeof newMessage.message === 'string' && newMessage.message.trim()) {
-      const msgId = String(newMessage.id || `msg_${Date.now()}`);
-      if (!(room.messages || []).some((m) => m.id === msgId)) {
-        room.messages.push({
-          id: msgId,
+      const msgId = String(newMessage.id || `msg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`);
+      const cleanText = newMessage.message.trim().slice(0, 2000);
+      const msgResult = await RoomState.updateOne(
+        { meetingCode: cleanCode, 'messages.id': { $ne: msgId } },
+        {
+          $push: {
+            messages: {
+              $each: [{
+                id: msgId,
+                senderName: verifiedName,
+                senderRole: verifiedRole,
+                message: cleanText,
+                createdAt: now
+              }],
+              $slice: -100
+            }
+          }
+        }
+      );
+      if (msgResult.modifiedCount > 0) {
+        ChatMessage.create({
+          interviewId: interview._id,
+          senderId: req.user?._id || null,
+          senderClientId: cleanSessionId || 'sync_guest',
           senderName: verifiedName,
           senderRole: verifiedRole,
-          message: newMessage.message.trim().slice(0, 2000),
-          createdAt: now
-        });
-        if (room.messages.length > 100) room.messages = room.messages.slice(-100);
+          message: cleanText
+        }).catch(() => {});
       }
     }
 
-    const activeIds = new Set(room.participants.map((p) => p.sessionId));
-    const sigCutoff = new Date(now.getTime() - 20_000);
-    room.signals = (room.signals || []).filter(
-      (s) => s && s.createdAt && new Date(s.createdAt) > sigCutoff && activeIds.has(s.toSessionId)
-    );
-
-    if (Array.isArray(outgoingSignals) && sessionId) {
-      for (const sig of outgoingSignals.slice(0, 20)) {
-        if (sig && sig.toSessionId && activeIds.has(sig.toSessionId) && sig.type && sig.payload) {
-          room.signals.push({
-            fromSessionId: sessionId,
-            toSessionId: sig.toSessionId,
+    // Atomic outgoing WebRTC signal push (never clobbers other peers' signals)
+    if (Array.isArray(outgoingSignals) && cleanSessionId && outgoingSignals.length > 0) {
+      const validSignals = [];
+      for (const sig of outgoingSignals.slice(0, 25)) {
+        if (
+          sig &&
+          typeof sig.toSessionId === 'string' &&
+          sig.toSessionId.trim() &&
+          ['offer', 'answer', 'ice-candidate'].includes(sig.type) &&
+          sig.payload !== undefined &&
+          sig.payload !== null
+        ) {
+          validSignals.push({
+            signalId: crypto.randomUUID(),
+            fromSessionId: cleanSessionId,
+            toSessionId: sig.toSessionId.trim().slice(0, 128),
             type: sig.type,
             payload: sig.payload,
             createdAt: now
           });
         }
       }
-    }
-
-    const myIncomingSignals = [];
-    if (sessionId) {
-      const remaining = [];
-      for (const s of room.signals) {
-        if (s.toSessionId === sessionId) myIncomingSignals.push(s);
-        else remaining.push(s);
+      if (validSignals.length > 0) {
+        await RoomState.updateOne(
+          { meetingCode: cleanCode },
+          { $push: { signals: { $each: validSignals, $slice: -200 } } }
+        );
       }
-      room.signals = remaining;
     }
 
-    room.updatedAt = now;
+    // Read fresh room snapshot
+    const room = await RoomState.findOne({ meetingCode: cleanCode }).lean();
+    const allParticipants = (room?.participants || []).filter(
+      (p) => p && p.lastSeen && new Date(p.lastSeen) > cutoff
+    );
 
-    if (typeof room.save === 'function') {
-      await room.save().catch(() => {});
+    // Extract incoming signals addressed to this session, then atomically pull only delivered + expired ones
+    const myIncomingSignals = [];
+    const deliveredSignalIds = [];
+    if (cleanSessionId && Array.isArray(room?.signals)) {
+      for (const s of room.signals) {
+        if (s && s.toSessionId === cleanSessionId && s.createdAt && new Date(s.createdAt) > sigCutoff) {
+          myIncomingSignals.push({
+            fromSessionId: s.fromSessionId,
+            toSessionId: s.toSessionId,
+            type: s.type,
+            payload: s.payload,
+            createdAt: s.createdAt
+          });
+          if (s.signalId) deliveredSignalIds.push(s.signalId);
+        }
+      }
     }
-    memRoomCache.set(cleanCode, room);
+
+    if (deliveredSignalIds.length > 0 || (room?.signals || []).length > 0) {
+      const pullQuery = deliveredSignalIds.length > 0
+        ? { $or: [{ signalId: { $in: deliveredSignalIds } }, { createdAt: { $lte: sigCutoff } }] }
+        : { createdAt: { $lte: sigCutoff } };
+      await RoomState.updateOne(
+        { meetingCode: cleanCode },
+        { $pull: { signals: pullQuery } }
+      );
+    }
+
+    const sanitizedChallenge = interview.challengeId
+      ? sanitizeChallengeForUser(interview.challengeId, verifiedRole)
+      : null;
+
+    memRoomCache.set(cleanCode, {
+      meetingCode: cleanCode,
+      participants: allParticipants,
+      updatedAt: now
+    });
     pruneRoomCache();
 
     return res.json({
       success: true,
       data: {
-        participants: room.participants,
-        activeCode: room.activeCode,
-        activeLanguage: room.activeLanguage,
-        messages: room.messages,
+        roomCode: cleanCode,
+        interviewStatus: interview.status,
+        participants: allParticipants,
+        activeCode: room?.activeCode ?? interview.activeCode ?? '',
+        activeLanguage: room?.activeLanguage ?? interview.activeLanguage ?? 'javascript',
+        challenge: sanitizedChallenge,
+        messages: (room?.messages || []).map((m) => ({
+          _id: m.id || m._id?.toString(),
+          id: m.id,
+          senderName: m.senderName,
+          senderRole: m.senderRole,
+          message: m.message,
+          createdAt: m.createdAt
+        })),
         signals: myIncomingSignals
       }
     });

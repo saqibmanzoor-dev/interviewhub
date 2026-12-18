@@ -176,4 +176,47 @@ describe('InterviewHub Backend API Suite', () => {
     expect(res.body.otp).toBeUndefined();
     expect(res.body.code).toBeUndefined();
   });
+
+  it('POST /api/v1/interviews/:code/sync connects two peers with code, chat, and WebRTC signals', async () => {
+    // Peer A joins and pushes code, chat message, and a WebRTC offer for Peer B
+    const peerA1 = await request(app)
+      .post(`/api/v1/interviews/${testMeetingCode}/sync`)
+      .set('Authorization', `Bearer ${interviewerToken}`)
+      .send({
+        sessionId: 'sess_peer_a',
+        name: 'Elena Rostova',
+        codeUpdate: 'function solve() { return 42; }',
+        languageUpdate: 'javascript',
+        newMessage: { id: 'msg_sync_1', message: 'Welcome to the room!' },
+        outgoingSignals: [
+          { toSessionId: 'sess_peer_b', type: 'offer', payload: { type: 'offer', sdp: 'v=0-mock-offer' } }
+        ]
+      });
+    expect(peerA1.status).toBe(200);
+    expect(peerA1.body.data.participants.some((p) => p.sessionId === 'sess_peer_a')).toBe(true);
+
+    // Peer B joins the same shared meetingCode and receives Peer A, code, chat, and the offer
+    const peerB1 = await request(app)
+      .post(`/api/v1/interviews/${testMeetingCode}/sync`)
+      .send({
+        sessionId: 'sess_peer_b',
+        name: 'Guest Candidate',
+        outgoingSignals: [
+          { toSessionId: 'sess_peer_a', type: 'answer', payload: { type: 'answer', sdp: 'v=0-mock-answer' } }
+        ]
+      });
+    expect(peerB1.status).toBe(200);
+    expect(peerB1.body.data.participants.length).toBeGreaterThanOrEqual(2);
+    expect(peerB1.body.data.activeCode).toBe('function solve() { return 42; }');
+    expect(peerB1.body.data.messages.some((m) => m.message === 'Welcome to the room!')).toBe(true);
+    expect(peerB1.body.data.signals.some((s) => s.type === 'offer' && s.payload?.sdp === 'v=0-mock-offer')).toBe(true);
+
+    // Peer A polls again and receives Peer B's answer (and Peer B's consumed offer is not re-delivered)
+    const peerA2 = await request(app)
+      .post(`/api/v1/interviews/${testMeetingCode}/sync`)
+      .set('Authorization', `Bearer ${interviewerToken}`)
+      .send({ sessionId: 'sess_peer_a' });
+    expect(peerA2.status).toBe(200);
+    expect(peerA2.body.data.signals.some((s) => s.type === 'answer' && s.payload?.sdp === 'v=0-mock-answer')).toBe(true);
+  });
 });

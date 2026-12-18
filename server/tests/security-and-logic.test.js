@@ -10,8 +10,10 @@ import {
   verifyRefreshToken
 } from '../src/utils/token.js';
 import { zonedWallTimeToUtc } from '../src/services/availabilityService.js';
-import { escapeHtml, escapeRegex } from '../src/utils/security.js';
+import { escapeHtml, escapeRegex, getSafeClientUrl } from '../src/utils/security.js';
 import { executeCode } from '../src/controllers/codeExecutionController.js';
+import RoomState from '../src/models/RoomState.js';
+import { sendMeetingStartedEmail } from '../src/services/emailService.js';
 
 function createMockRes() {
   const res = {
@@ -145,5 +147,57 @@ describe('Phase 1 & 2 Security & Logic Verification', () => {
       .get('/health')
       .set('Origin', 'https://evil-attacker.example');
     expect(evilRes.status).toBe(403);
+  });
+
+  it('RoomState schema validates serverless sync messages and WebRTC signals without stripping fields', () => {
+    const doc = new RoomState({
+      meetingCode: 'abc-defg-hij',
+      activeCode: 'console.log(1);',
+      activeLanguage: 'javascript',
+      participants: [{ sessionId: 's_1', name: 'Host', role: 'interviewer', mic: true, video: true }],
+      messages: [{ id: 'msg_1', senderName: 'Host', senderRole: 'interviewer', message: 'Hello!' }],
+      signals: [{
+        signalId: 'sig_1',
+        fromSessionId: 's_1',
+        toSessionId: 's_2',
+        type: 'offer',
+        payload: { type: 'offer', sdp: 'v=0...' }
+      }]
+    });
+    expect(doc.validateSync()).toBeUndefined();
+    expect(doc.signals[0].type).toBe('offer');
+    expect(doc.signals[0].payload).toEqual({ type: 'offer', sdp: 'v=0...' });
+    expect(doc.messages[0].senderName).toBe('Host');
+    expect(doc.messages[0].message).toBe('Hello!');
+  });
+
+  it('getSafeClientUrl prefers request origin / forwarded host over localhost fallback', () => {
+    expect(getSafeClientUrl({ headers: { origin: 'https://interviewhub-demo.vercel.app' } }))
+      .toBe('https://interviewhub-demo.vercel.app');
+    expect(getSafeClientUrl({ headers: { 'x-forwarded-host': 'interviewhub.vercel.app', 'x-forwarded-proto': 'https' } }))
+      .toBe('https://interviewhub.vercel.app');
+  });
+
+  it('sendMeetingStartedEmail dispatches for deliverable emails and simulates mock domains', async () => {
+    const realRes = await sendMeetingStartedEmail({
+      recipientEmail: 'recruiter@gmail.com',
+      recipientName: 'Recruiter',
+      startedByName: 'Candidate',
+      candidateName: 'Candidate',
+      interviewTitle: 'Frontend Screen',
+      meetingCode: 'abc-defg-hij',
+      clientUrl: 'https://interviewhub-demo.vercel.app'
+    });
+    expect(realRes.success).toBe(true);
+    expect(realRes.simulated).toBeUndefined();
+
+    const mockRes = await sendMeetingStartedEmail({
+      recipientEmail: 'rachel.green@example.com',
+      recipientName: 'Rachel',
+      interviewTitle: 'Frontend Screen',
+      meetingCode: 'abc-defg-hij'
+    });
+    expect(mockRes.success).toBe(true);
+    expect(mockRes.simulated).toBe(true);
   });
 });

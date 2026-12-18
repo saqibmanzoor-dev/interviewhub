@@ -12,6 +12,7 @@ import {
   sendRescheduleEmail,
   sendCancellationEmail
 } from '../services/emailService.js';
+import { getSafeClientUrl } from '../utils/security.js';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -269,35 +270,68 @@ export async function createPublicBooking(req, res, next) {
       details: { eventType: eventType.slug, candidateEmail: cleanEmail, meetingCode: interview.meetingCode }
     }).catch(() => {});
 
-    sendBookingConfirmationEmail({
-      recipientEmail: cleanEmail,
-      recipientName: cleanName,
-      hostName: host.name,
-      hostEmail: host.email,
-      eventTitle: eventType.title,
-      scheduledStart: start,
-      scheduledEnd: end,
-      durationMinutes: durationMins,
-      meetingCode: interview.meetingCode,
-      manageToken,
+    const clientUrl = getSafeClientUrl(req);
+    const bookingEmailTasks = [];
+    const emailedSet = new Set();
+
+    const queueBookingEmail = ({ email, name, titleText, timeZone }) => {
+      const clean = typeof email === 'string' ? email.trim().toLowerCase() : '';
+      if (!clean || emailedSet.has(clean)) return;
+      emailedSet.add(clean);
+      bookingEmailTasks.push(
+        sendBookingConfirmationEmail({
+          recipientEmail: clean,
+          recipientName: name || 'Participant',
+          hostName: host.name,
+          hostEmail: host.email,
+          eventTitle: titleText,
+          scheduledStart: start,
+          scheduledEnd: end,
+          durationMinutes: durationMins,
+          meetingCode: interview.meetingCode,
+          manageToken,
+          timeZone: timeZone || hostTz,
+          clientUrl
+        })
+      );
+    };
+
+    queueBookingEmail({
+      email: cleanEmail,
+      name: cleanName,
+      titleText: eventType.title,
       timeZone: hostTz
-    }).catch(() => {});
+    });
 
     if (host.email && host.notificationPreferences?.emailInvitations !== false) {
-      sendBookingConfirmationEmail({
-        recipientEmail: host.email,
-        recipientName: host.name,
-        hostName: host.name,
-        hostEmail: host.email,
-        eventTitle: `${eventType.title} (with ${cleanName})`,
-        scheduledStart: start,
-        scheduledEnd: end,
-        durationMinutes: durationMins,
-        meetingCode: interview.meetingCode,
-        manageToken,
+      queueBookingEmail({
+        email: host.email,
+        name: host.name,
+        titleText: `${eventType.title} (with ${cleanName})`,
         timeZone: hostTz
-      }).catch(() => {});
+      });
     }
+
+    const orgRecruiters = await User.find({
+      role: 'recruiter',
+      organizationId: host.organizationId || 'default-org'
+    })
+      .select('name email timezone notificationPreferences')
+      .lean()
+      .catch(() => []);
+
+    for (const recruiter of orgRecruiters) {
+      if (recruiter?.email && recruiter.notificationPreferences?.emailInvitations !== false) {
+        queueBookingEmail({
+          email: recruiter.email,
+          name: recruiter.name || 'Recruiter',
+          titleText: `New Booking: ${eventType.title} (${cleanName} with ${host.name})`,
+          timeZone: recruiter.timezone || hostTz
+        });
+      }
+    }
+
+    await Promise.allSettled(bookingEmailTasks);
 
     return res.status(201).json({
       success: true,
@@ -445,28 +479,40 @@ export async function rescheduleBooking(req, res, next) {
     const candidateName = interview.attendeeName || interview.candidateId?.name || 'Candidate';
     const hostTz = host.timezone || 'UTC';
 
+    const clientUrl = getSafeClientUrl(req);
+    const rescheduleEmailTasks = [];
     if (candidateEmail) {
-      sendRescheduleEmail({
-        recipientEmail: candidateEmail,
-        recipientName: candidateName,
-        hostName: host.name,
-        eventTitle: interview.title,
-        newStart: start,
-        meetingCode: interview.meetingCode,
-        timeZone: hostTz
-      }).catch(() => {});
+      rescheduleEmailTasks.push(
+        sendRescheduleEmail({
+          recipientEmail: candidateEmail,
+          recipientName: candidateName,
+          hostName: host.name,
+          eventTitle: interview.title,
+          newStart: start,
+          meetingCode: interview.meetingCode,
+          timeZone: hostTz,
+          clientUrl
+        })
+      );
     }
 
-    if (host.email) {
-      sendRescheduleEmail({
-        recipientEmail: host.email,
-        recipientName: host.name,
-        hostName: host.name,
-        eventTitle: `Rescheduled: ${interview.title}`,
-        newStart: start,
-        meetingCode: interview.meetingCode,
-        timeZone: hostTz
-      }).catch(() => {});
+    if (host.email && host.email.toLowerCase() !== candidateEmail?.toLowerCase()) {
+      rescheduleEmailTasks.push(
+        sendRescheduleEmail({
+          recipientEmail: host.email,
+          recipientName: host.name,
+          hostName: host.name,
+          eventTitle: `Rescheduled: ${interview.title}`,
+          newStart: start,
+          meetingCode: interview.meetingCode,
+          timeZone: hostTz,
+          clientUrl
+        })
+      );
+    }
+
+    if (rescheduleEmailTasks.length > 0) {
+      await Promise.allSettled(rescheduleEmailTasks);
     }
 
     AuditLog.create({
@@ -528,28 +574,37 @@ export async function cancelBooking(req, res, next) {
     const candidateName = interview.attendeeName || interview.candidateId?.name || 'Candidate';
     const hostTz = host?.timezone || 'UTC';
 
+    const cancelEmailTasks = [];
     if (candidateEmail) {
-      sendCancellationEmail({
-        recipientEmail: candidateEmail,
-        recipientName: candidateName,
-        hostName: host?.name || 'Interviewer',
-        eventTitle: interview.title,
-        scheduledStart: interview.scheduledStart,
-        reason: interview.cancellationReason,
-        timeZone: hostTz
-      }).catch(() => {});
+      cancelEmailTasks.push(
+        sendCancellationEmail({
+          recipientEmail: candidateEmail,
+          recipientName: candidateName,
+          hostName: host?.name || 'Interviewer',
+          eventTitle: interview.title,
+          scheduledStart: interview.scheduledStart,
+          reason: interview.cancellationReason,
+          timeZone: hostTz
+        })
+      );
     }
 
-    if (host?.email) {
-      sendCancellationEmail({
-        recipientEmail: host.email,
-        recipientName: host.name,
-        hostName: host.name,
-        eventTitle: `Cancelled: ${interview.title}`,
-        scheduledStart: interview.scheduledStart,
-        reason: interview.cancellationReason,
-        timeZone: hostTz
-      }).catch(() => {});
+    if (host?.email && host.email.toLowerCase() !== candidateEmail?.toLowerCase()) {
+      cancelEmailTasks.push(
+        sendCancellationEmail({
+          recipientEmail: host.email,
+          recipientName: host.name,
+          hostName: host.name,
+          eventTitle: `Cancelled: ${interview.title}`,
+          scheduledStart: interview.scheduledStart,
+          reason: interview.cancellationReason,
+          timeZone: hostTz
+        })
+      );
+    }
+
+    if (cancelEmailTasks.length > 0) {
+      await Promise.allSettled(cancelEmailTasks);
     }
 
     AuditLog.create({

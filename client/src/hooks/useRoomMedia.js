@@ -1,15 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-const ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' }
-];
+function buildIceServers() {
+  const servers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' }
+  ];
+  const turnUrl = import.meta.env.VITE_TURN_URL;
+  if (turnUrl) {
+    const turnConfig = { urls: turnUrl.split(',').map((u) => u.trim()).filter(Boolean) };
+    if (import.meta.env.VITE_TURN_USERNAME) turnConfig.username = import.meta.env.VITE_TURN_USERNAME;
+    if (import.meta.env.VITE_TURN_CREDENTIAL) turnConfig.credential = import.meta.env.VITE_TURN_CREDENTIAL;
+    servers.push(turnConfig);
+  }
+  return servers;
+}
+
+const ICE_SERVERS = buildIceServers();
 
 /**
- * Single clean WebRTC + local media hook signaled exclusively through Socket.IO.
- * Guarantees proper track cleanup on unmount and prevents camera/screen-share leaks.
+ * Clean WebRTC + local media hook supporting both Socket.IO and serverless HTTP /sync signaling.
+ * Handles getUserMedia() arriving before OR after peer connection setup without dropping media.
  */
-export function useRoomMedia({ socketRef }) {
+export function useRoomMedia({ onSendSignal, onMediaToggle }) {
   const [micOn, setMicOn] = useState(true);
   const [videoOn, setVideoOn] = useState(true);
   const [screenSharing, setScreenSharing] = useState(false);
@@ -22,12 +35,43 @@ export function useRoomMedia({ socketRef }) {
   const screenStreamRef = useRef(null);
   const remoteStreamRef = useRef(null);
   const pcRef = useRef(null);
-  const remoteSocketIdRef = useRef(null);
+  const remotePeerIdRef = useRef(null);
   const pendingIceRef = useRef([]);
+  const sendSignalRef = useRef(onSendSignal);
+  const mediaToggleRef = useRef(onMediaToggle);
+
+  useEffect(() => {
+    sendSignalRef.current = onSendSignal;
+  }, [onSendSignal]);
+
+  useEffect(() => {
+    mediaToggleRef.current = onMediaToggle;
+  }, [onMediaToggle]);
 
   const attachLocalPreview = useCallback((stream) => {
     if (localVideoRef.current) {
       localVideoRef.current.srcObject = stream || null;
+    }
+  }, []);
+
+  const syncStreamToPeerConnection = useCallback((stream) => {
+    const pc = pcRef.current;
+    if (!pc || !stream) return;
+
+    const senders = pc.getSenders();
+    for (const track of stream.getTracks()) {
+      const existing = senders.find(
+        (s) => s.track?.kind === track.kind || (!s.track && pc.getTransceivers().some((t) => t.sender === s && t.receiver?.track?.kind === track.kind))
+      );
+      if (existing) {
+        existing.replaceTrack(track).catch(() => {});
+      } else {
+        try {
+          pc.addTrack(track, stream);
+        } catch {
+          // Ignore if already attached
+        }
+      }
     }
   }, []);
 
@@ -36,10 +80,11 @@ export function useRoomMedia({ socketRef }) {
       pcRef.current.ontrack = null;
       pcRef.current.onicecandidate = null;
       pcRef.current.oniceconnectionstatechange = null;
+      pcRef.current.onconnectionstatechange = null;
       pcRef.current.close();
       pcRef.current = null;
     }
-    remoteSocketIdRef.current = null;
+    remotePeerIdRef.current = null;
     pendingIceRef.current = [];
     remoteStreamRef.current = null;
     if (remoteVideoRef.current) {
@@ -49,75 +94,105 @@ export function useRoomMedia({ socketRef }) {
   }, []);
 
   const ensurePeerConnection = useCallback(
-    (targetSocketId) => {
-      if (pcRef.current && remoteSocketIdRef.current === targetSocketId) {
+    (targetPeerId) => {
+      if (pcRef.current && remotePeerIdRef.current === targetPeerId) {
         return pcRef.current;
       }
       closePeerConnection();
-      remoteSocketIdRef.current = targetSocketId;
+      remotePeerIdRef.current = targetPeerId;
 
       const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
       pcRef.current = pc;
 
       const activeStream = screenStreamRef.current || localStreamRef.current;
       if (activeStream) {
-        activeStream.getTracks().forEach((track) => {
-          pc.addTrack(track, activeStream);
-        });
+        const audioTracks = activeStream.getAudioTracks();
+        const videoTracks = activeStream.getVideoTracks();
+        if (audioTracks.length > 0) {
+          audioTracks.forEach((track) => pc.addTrack(track, activeStream));
+        } else {
+          pc.addTransceiver('audio', { direction: 'sendrecv' });
+        }
+        if (videoTracks.length > 0) {
+          videoTracks.forEach((track) => pc.addTrack(track, activeStream));
+        } else {
+          pc.addTransceiver('video', { direction: 'sendrecv' });
+        }
+      } else {
+        // Reserve sendrecv transceivers so offers/answers negotiate audio+video even before getUserMedia resolves
+        pc.addTransceiver('audio', { direction: 'sendrecv' });
+        pc.addTransceiver('video', { direction: 'sendrecv' });
       }
 
       pc.onicecandidate = (event) => {
-        if (event.candidate && socketRef.current && remoteSocketIdRef.current) {
-          socketRef.current.emit('webrtc:ice-candidate', {
-            targetSocketId: remoteSocketIdRef.current,
-            candidate: event.candidate
-          });
+        if (event.candidate && remotePeerIdRef.current && sendSignalRef.current) {
+          sendSignalRef.current('ice-candidate', remotePeerIdRef.current, event.candidate.toJSON ? event.candidate.toJSON() : event.candidate);
         }
       };
 
       pc.ontrack = (event) => {
-        const stream = event.streams?.[0] || new MediaStream([event.track]);
-        remoteStreamRef.current = stream;
+        let stream = event.streams?.[0];
+        if (!stream) {
+          if (!remoteStreamRef.current) {
+            remoteStreamRef.current = new MediaStream();
+          }
+          remoteStreamRef.current.addTrack(event.track);
+          stream = remoteStreamRef.current;
+        } else {
+          remoteStreamRef.current = stream;
+        }
         if (remoteVideoRef.current) {
           remoteVideoRef.current.srcObject = stream;
+          remoteVideoRef.current.play?.().catch(() => {});
         }
         setRemoteConnected(true);
       };
 
-      pc.oniceconnectionstatechange = () => {
-        if (['disconnected', 'failed', 'closed'].includes(pc.iceConnectionState)) {
+      const handleStateChange = () => {
+        const ice = pc.iceConnectionState;
+        const conn = pc.connectionState;
+        if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+          setRemoteConnected(true);
+        } else if (['disconnected', 'failed', 'closed'].includes(ice) || ['failed', 'closed'].includes(conn)) {
           setRemoteConnected(false);
         }
       };
 
+      pc.oniceconnectionstatechange = handleStateChange;
+      pc.onconnectionstatechange = handleStateChange;
+
       return pc;
     },
-    [closePeerConnection, socketRef]
+    [closePeerConnection]
   );
 
   const createOfferForPeer = useCallback(
-    async (targetSocketId) => {
-      if (!targetSocketId || !socketRef.current) return;
+    async (targetPeerId) => {
+      if (!targetPeerId || !sendSignalRef.current) return;
       try {
-        const pc = ensurePeerConnection(targetSocketId);
+        const pc = ensurePeerConnection(targetPeerId);
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-        socketRef.current.emit('webrtc:offer', {
-          targetSocketId,
-          sdp: pc.localDescription
+        sendSignalRef.current('offer', targetPeerId, {
+          type: pc.localDescription.type,
+          sdp: pc.localDescription.sdp
         });
       } catch (err) {
         console.warn('[WebRTC offer]', err?.message);
       }
     },
-    [ensurePeerConnection, socketRef]
+    [ensurePeerConnection]
   );
 
   const handleOffer = useCallback(
-    async ({ senderSocketId, sdp }) => {
-      if (!senderSocketId || !sdp || !socketRef.current) return;
+    async ({ senderSocketId, senderId, sdp }) => {
+      const peerId = senderId || senderSocketId;
+      if (!peerId || !sdp || !sendSignalRef.current) return;
       try {
-        const pc = ensurePeerConnection(senderSocketId);
+        const pc = ensurePeerConnection(peerId);
+        if (pc.signalingState !== 'stable') {
+          await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+        }
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
         for (const candidate of pendingIceRef.current) {
           await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
@@ -125,20 +200,21 @@ export function useRoomMedia({ socketRef }) {
         pendingIceRef.current = [];
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        socketRef.current.emit('webrtc:answer', {
-          targetSocketId: senderSocketId,
-          sdp: pc.localDescription
+        sendSignalRef.current('answer', peerId, {
+          type: pc.localDescription.type,
+          sdp: pc.localDescription.sdp
         });
       } catch (err) {
         console.warn('[WebRTC answer]', err?.message);
       }
     },
-    [ensurePeerConnection, socketRef]
+    [ensurePeerConnection]
   );
 
   const handleAnswer = useCallback(async ({ sdp }) => {
     if (!pcRef.current || !sdp) return;
     try {
+      if (pcRef.current.signalingState !== 'have-local-offer') return;
       await pcRef.current.setRemoteDescription(new RTCSessionDescription(sdp));
       for (const candidate of pendingIceRef.current) {
         await pcRef.current.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
@@ -178,6 +254,7 @@ export function useRoomMedia({ socketRef }) {
         }
         localStreamRef.current = stream;
         attachLocalPreview(stream);
+        syncStreamToPeerConnection(stream);
         setMediaError('');
       } catch {
         if (!cancelled) {
@@ -198,21 +275,21 @@ export function useRoomMedia({ socketRef }) {
       screenStreamRef.current?.getTracks().forEach((t) => t.stop());
       screenStreamRef.current = null;
     };
-  }, [attachLocalPreview, closePeerConnection]);
+  }, [attachLocalPreview, closePeerConnection, syncStreamToPeerConnection]);
 
   const toggleMic = useCallback(() => {
     const next = !micOn;
     localStreamRef.current?.getAudioTracks().forEach((t) => { t.enabled = next; });
     setMicOn(next);
-    socketRef.current?.emit('media:toggle', { mic: next, video: videoOn });
-  }, [micOn, videoOn, socketRef]);
+    mediaToggleRef.current?.({ mic: next, video: videoOn });
+  }, [micOn, videoOn]);
 
   const toggleVideo = useCallback(() => {
     const next = !videoOn;
     localStreamRef.current?.getVideoTracks().forEach((t) => { t.enabled = next; });
     setVideoOn(next);
-    socketRef.current?.emit('media:toggle', { mic: micOn, video: next });
-  }, [micOn, videoOn, socketRef]);
+    mediaToggleRef.current?.({ mic: micOn, video: next });
+  }, [micOn, videoOn]);
 
   const stopScreenShare = useCallback(() => {
     screenStreamRef.current?.getTracks().forEach((t) => t.stop());

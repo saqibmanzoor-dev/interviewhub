@@ -108,7 +108,14 @@ export default function Interviews() {
       if (created) {
         setInterviews((prev) => [created, ...prev]);
       }
-      toast.success('Interview scheduled and invitation dispatched');
+      const delivery = res.data?.emailDelivery;
+      if (delivery && delivery.failed > 0 && delivery.sent === 0) {
+        toast.warning('Interview scheduled, but email delivery failed — check SMTP configuration.');
+      } else if (delivery && delivery.sent === 0 && delivery.simulated > 0) {
+        toast.success('Interview scheduled (demo/mock email addresses were simulated)');
+      } else {
+        toast.success('Interview scheduled and invitation dispatched');
+      }
       setCreateOpen(false);
       setForm({
         title: '',
